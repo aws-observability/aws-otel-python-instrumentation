@@ -68,11 +68,15 @@ from logging import ERROR, Logger, getLogger
 
 from amazon.opentelemetry.distro._utils import (
     OTEL_METRICS_ADD_APPLICATION_SIGNALS_DIMENSIONS,
+    get_aws_dns_suffix,
     get_aws_region,
+    get_env,
     is_agent_observability_enabled,
+    is_agentcore_runtime_environment,
     is_installed,
 )
 from amazon.opentelemetry.distro.aws_opentelemetry_configurator import APPLICATION_SIGNALS_ENABLED_CONFIG
+from amazon.opentelemetry.distro.debugger.debugger import initialize_debugger
 from amazon.opentelemetry.distro.patches._instrumentation_patch import apply_instrumentation_patches
 from opentelemetry import propagate
 from opentelemetry.distro import OpenTelemetryDistro
@@ -100,6 +104,7 @@ from opentelemetry.sdk.environment_variables import (
     OTEL_EXPORTER_OTLP_PROTOCOL,
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
 )
+from opentelemetry.trace import get_tracer_provider
 from opentelemetry.util._importlib_metadata import EntryPoint, entry_points
 
 _logger: Logger = getLogger(__name__)
@@ -107,9 +112,16 @@ _logger: Logger = getLogger(__name__)
 _load._logger.setLevel(LEVELS.get(os.environ.get(OTEL_PYTHON_LOG_LEVEL, "error").lower(), ERROR))
 
 
-# When set to "true", opt in to AWS agentic instrumentors over third-party ones (e.g. OpenInference),
-# even if both are installed. By default, auto-detection prefers third-party when present.
-AWS_AGENTIC_INSTRUMENTATION_OPT_IN = "AWS_AGENTIC_INSTRUMENTATION_OPT_IN"
+# Controls AWS native agentic instrumentors when AGENT_OBSERVABILITY_ENABLED=true.
+# This switch only governs the aws_* side; third-party instrumentors are never disabled
+# by ADOT — uninstall them or use OTEL_PYTHON_DISABLED_INSTRUMENTATIONS to opt out.
+# Values:
+#   "auto" (default, also when unset): load aws_* unless a same-library third-party is registered.
+#   "enabled" : load all aws_* unconditionally.
+#   "disabled": skip all aws_*.
+AWS_GENAI_INSTRUMENTATION = "AWS_GENAI_INSTRUMENTATION"
+# Legacy: use AWS_GENAI_INSTRUMENTATION.
+AWS_AGENTIC_INSTRUMENTATION = "AWS_AGENTIC_INSTRUMENTATION"
 
 # Maps third-party instrumentor entry point names to their AWS native equivalents.
 # Used for mutual exclusion: only one side instruments each library at a time.
@@ -121,10 +133,6 @@ _THIRDPARTY_TO_AWS_NATIVE = {
     "mcp": "aws_mcp",
     "openai_agents": "aws_openai_agents",
 }
-
-# Dist names owned by ADOT that register entry points with the same names as third-party ones.
-# These are excluded from third-party detection to avoid false positives.
-_ADOT_OWNED_DISTS = {"opentelemetry-instrumentation-openai-agents-v2"}
 
 
 class AwsOpenTelemetryDistro(OpenTelemetryDistro):
@@ -195,7 +203,12 @@ class AwsOpenTelemetryDistro(OpenTelemetryDistro):
             # override the default propagators.
             importlib.reload(propagate)
 
-        os.environ.setdefault(OTEL_PYTHON_ID_GENERATOR, "xray")
+        if is_agentcore_runtime_environment():
+            # AgentCore Runtime can start sessions from a memory snapshot, which repeats the state of Python's
+            # `random` module in every session. Read IDs from the OS instead, so sessions don't repeat IDs.
+            os.environ.setdefault(OTEL_PYTHON_ID_GENERATOR, "snapshot_safe")
+        else:
+            os.environ.setdefault(OTEL_PYTHON_ID_GENERATOR, "xray")
         os.environ.setdefault(
             OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION, "base2_exponential_bucket_histogram"
         )
@@ -209,11 +222,12 @@ class AwsOpenTelemetryDistro(OpenTelemetryDistro):
             region = get_aws_region()
             if not os.environ.get(OTEL_EXPORTER_OTLP_ENDPOINT):
                 if region:
+                    endpoint_suffix = get_aws_dns_suffix(region)
                     os.environ.setdefault(
-                        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, f"https://xray.{region}.amazonaws.com/v1/traces"
+                        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, f"https://xray.{region}.{endpoint_suffix}/v1/traces"
                     )
                     os.environ.setdefault(
-                        OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, f"https://logs.{region}.amazonaws.com/v1/logs"
+                        OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, f"https://logs.{region}.{endpoint_suffix}/v1/logs"
                     )
                 else:
                     _logger.warning(
@@ -237,15 +251,26 @@ class AwsOpenTelemetryDistro(OpenTelemetryDistro):
         if kwargs.get("apply_patches", True):
             apply_instrumentation_patches()
 
+        # Attempt debugger initialization; no-op unless the user opts in via
+        # OTEL_AWS_DYNAMIC_INSTRUMENTATION_ENABLED=true.
+        AwsOpenTelemetryDistro._initialize_debugger()
+
+    @staticmethod
+    def _initialize_debugger():
+        """Initialize debugger with the configured tracer provider."""
+        try:
+            tracer_provider = get_tracer_provider()
+            initialize_debugger(tracer_provider)
+        except Exception as exception:  # pylint: disable=broad-exception-caught
+            _logger.debug("Debugger initialization skipped: %s", exception)
+
     def load_instrumentor(self, entry_point: EntryPoint, **kwargs):
-        """Mutual exclusion between AWS native and third-party agentic instrumentors.
+        """Skip AWS native agentic instrumentors that should not load.
 
         When agent observability is enabled:
-        - Skip ADOT-owned dists that duplicate an aws_* entry point (e.g. openai-agents-v2).
-        - Auto-detect: if a third-party instrumentor is registered for the same library,
-          skip the AWS native one. If not, skip the third-party one.
-        - AWS_AGENTIC_INSTRUMENTATION_OPT_IN=true overrides auto-detection and forces
-          AWS native instrumentors, skipping third-party ones.
+        - AWS_GENAI_INSTRUMENTATION or AWS_AGENTIC_INSTRUMENTATION
+          (auto/enabled/disabled) governs the aws_* side only. Third-party
+          instrumentors are never touched here.
         """
         if is_agent_observability_enabled() and self._should_skip_instrumentor(entry_point):
             return
@@ -253,24 +278,33 @@ class AwsOpenTelemetryDistro(OpenTelemetryDistro):
 
     @staticmethod
     def _should_skip_instrumentor(entry_point):
-        if entry_point.dist and entry_point.dist.name in _ADOT_OWNED_DISTS:
+        is_native = entry_point.name in _THIRDPARTY_TO_AWS_NATIVE.values()
+        if not is_native:
+            return False
+
+        mode_variable = (
+            AWS_GENAI_INSTRUMENTATION if AWS_GENAI_INSTRUMENTATION in os.environ else AWS_AGENTIC_INSTRUMENTATION
+        )
+        raw_mode = get_env(AWS_GENAI_INSTRUMENTATION, AWS_AGENTIC_INSTRUMENTATION, "auto")
+        mode = raw_mode.lower()
+        if mode not in ("auto", "enabled", "disabled"):
+            _logger.warning(
+                "Unknown %s=%r — falling back to 'auto'. Valid values: auto, enabled, disabled.",
+                mode_variable,
+                raw_mode,
+            )
+            mode = "auto"
+
+        if mode == "enabled":
+            return False
+        if mode == "disabled":
+            _logger.debug("Skipping %s: %s=disabled", entry_point.name, mode_variable)
             return True
 
-        prefer_native = os.environ.get(AWS_AGENTIC_INSTRUMENTATION_OPT_IN, "false").lower() == "true"
-        third_party_names = {
-            ep.name
-            for ep in entry_points(group="opentelemetry_instrumentor")
-            if not (ep.dist and ep.dist.name in _ADOT_OWNED_DISTS)
-        }
-
-        if entry_point.name in _THIRDPARTY_TO_AWS_NATIVE.values() and not prefer_native:
-            for tp_name, aws_name in _THIRDPARTY_TO_AWS_NATIVE.items():
-                if entry_point.name == aws_name and tp_name in third_party_names:
-                    _logger.debug("Skipping %s: third-party %s is registered", aws_name, tp_name)
-                    return True
-
-        if entry_point.name in _THIRDPARTY_TO_AWS_NATIVE and prefer_native:
-            _logger.debug("Skipping third-party %s: AWS native preferred", entry_point.name)
-            return True
-
+        # mode == "auto": skip the native side if a same-library third-party is registered.
+        third_party_names = {ep.name for ep in entry_points(group="opentelemetry_instrumentor")}
+        for tp_name, aws_name in _THIRDPARTY_TO_AWS_NATIVE.items():
+            if entry_point.name == aws_name and tp_name in third_party_names:
+                _logger.debug("Skipping %s: third-party %s is registered", aws_name, tp_name)
+                return True
         return False

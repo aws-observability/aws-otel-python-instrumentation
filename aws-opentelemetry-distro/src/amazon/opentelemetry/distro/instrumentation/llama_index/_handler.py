@@ -3,7 +3,7 @@
 import inspect
 import logging
 from time import time_ns
-from typing import Any, AsyncGenerator, Dict, Optional
+from typing import Any, AsyncGenerator, Dict, Generator, Optional
 
 from llama_index.core.agent.workflow import AgentWorkflow, BaseWorkflowAgent
 from llama_index.core.agent.workflow.workflow_events import AgentSetup
@@ -20,11 +20,15 @@ from llama_index.core.tools import BaseTool
 from llama_index.core.tools.types import ToolOutput
 from pydantic import PrivateAttr
 
-from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils import skip_instrumentation_if_suppressed
+from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils import (
+    skip_instrumentation_if_suppressed,
+    to_tool_attribute_value,
+)
 from opentelemetry import context as context_api
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GEN_AI_AGENT_NAME,
     GEN_AI_OPERATION_NAME,
+    GEN_AI_REQUEST_STREAM,
     GenAiOperationNameValues,
 )
 from opentelemetry.trace import SpanKind, Tracer, set_span_in_context
@@ -181,9 +185,12 @@ class _SpanHandler(BaseSpanHandler[_Span], extra="allow"):
             if agent_name:
                 span[GEN_AI_AGENT_NAME] = agent_name
                 span._span_name = f"run_agent_step {agent_name}"
+            span.process_agent_setup_input(agent_setup)
         else:
             span.process_instance(instance)
             span.process_input(instance, bound_args)
+            if id_.partition("-")[0].rpartition(".")[-1] in ("stream_chat", "astream_chat"):
+                span[GEN_AI_REQUEST_STREAM] = True
 
         return span
 
@@ -204,12 +211,14 @@ class _SpanHandler(BaseSpanHandler[_Span], extra="allow"):
         if span.is_passthrough:
             return span
 
-        if isinstance(result, AsyncGenerator):
+        if isinstance(result, (AsyncGenerator, Generator)):
             span.set_deferred()
             return None
 
         if isinstance(result, ToolOutput):
-            span._attributes[GEN_AI_TOOL_CALL_RESULT] = result.content
+            span._attributes[GEN_AI_TOOL_CALL_RESULT] = to_tool_attribute_value(result.content)
+        elif span._attributes.get(GEN_AI_OPERATION_NAME) == GenAiOperationNameValues.INVOKE_AGENT.value:
+            span.process_agent_output(result)
         span.end()
         return span
 

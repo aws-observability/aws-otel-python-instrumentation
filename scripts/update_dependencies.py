@@ -21,6 +21,8 @@ PYTHON_CORE_DEPS = [
 # Dependencies that use the second version number (opentelemetry-python-contrib)
 CONTRIB_DEPS = [
     "opentelemetry-distro",
+    # Released from opentelemetry-python, but versioned with the contrib version number
+    "opentelemetry-semantic-conventions",
     "opentelemetry-processor-baggage",
     "opentelemetry-propagator-ot-trace",
     "opentelemetry-test-utils",
@@ -32,14 +34,12 @@ CONTRIB_DEPS = [
     "opentelemetry-instrumentation-aiopg",
     "opentelemetry-instrumentation-asgi",
     "opentelemetry-instrumentation-asyncpg",
-    "opentelemetry-instrumentation-boto",
     "opentelemetry-instrumentation-boto3sqs",
     "opentelemetry-instrumentation-botocore",
     "opentelemetry-instrumentation-celery",
     "opentelemetry-instrumentation-confluent-kafka",
     "opentelemetry-instrumentation-dbapi",
     "opentelemetry-instrumentation-django",
-    "opentelemetry-instrumentation-elasticsearch",
     "opentelemetry-instrumentation-falcon",
     "opentelemetry-instrumentation-fastapi",
     "opentelemetry-instrumentation-flask",
@@ -63,6 +63,7 @@ CONTRIB_DEPS = [
     "opentelemetry-instrumentation-sqlite3",
     "opentelemetry-instrumentation-starlette",
     "opentelemetry-instrumentation-system-metrics",
+    "opentelemetry-instrumentation-threading",
     "opentelemetry-instrumentation-tornado",
     "opentelemetry-instrumentation-tortoiseorm",
     "opentelemetry-instrumentation-urllib",
@@ -71,8 +72,8 @@ CONTRIB_DEPS = [
     "opentelemetry-instrumentation-cassandra",
 ]
 
-# AWS-specific packages with independent versioning
-AWS_DEPS = [
+# Packages with independent versioning (not tied to opentelemetry-python or contrib)
+INDEPENDENT_DEPS = [
     "opentelemetry-sdk-extension-aws",
     "opentelemetry-propagator-aws-xray",
 ]
@@ -105,7 +106,7 @@ def _replace_tox_repo_branches(content, otel_python_version, otel_contrib_versio
     return content, bool(count)
 
 
-def update_file_dependencies(file_path, otel_python_version, otel_contrib_version, aws_versions):
+def update_file_dependencies(file_path, otel_python_version, otel_contrib_version, independent_versions):
     """Update all Otel dependencies in a given file"""
     try:
         with open(file_path, "r", encoding="utf-8") as input_file:
@@ -119,7 +120,7 @@ def update_file_dependencies(file_path, otel_python_version, otel_contrib_versio
         content, changed = _replace_dep_versions(content, CONTRIB_DEPS, otel_contrib_version)
         updated = updated or changed
 
-        for dep, version in aws_versions.items():
+        for dep, version in independent_versions.items():
             if version:
                 content, changed = _replace_dep_versions(content, [dep], version)
                 updated = updated or changed
@@ -149,10 +150,10 @@ def main():
         sys.exit(1)
 
     if not aws_sdk_ext_version or not aws_xray_prop_version:
-        print("Error: AWS dependency versions required")
+        print("Error: independent dependency versions required")
         sys.exit(1)
 
-    aws_versions = {
+    independent_versions = {
         "opentelemetry-sdk-extension-aws": aws_sdk_ext_version,
         "opentelemetry-propagator-aws-xray": aws_xray_prop_version,
     }
@@ -162,6 +163,7 @@ def main():
         "aws-opentelemetry-distro/pyproject.toml",
         "contract-tests/images/mock-collector/pyproject.toml",
         "contract-tests/images/mock-collector/requirements.txt",
+        "contract-tests/images/applications/cloudwatch-plugin-otel/requirements.txt",
         "contract-tests/tests/pyproject.toml",
         "lambda-layer/src/tests/requirements.txt",
         "tox.ini",
@@ -169,7 +171,7 @@ def main():
 
     any_updated = False
     for file_path in files_to_update:
-        if update_file_dependencies(file_path, otel_python_version, otel_contrib_version, aws_versions):
+        if update_file_dependencies(file_path, otel_python_version, otel_contrib_version, independent_versions):
             any_updated = True
 
     if any_updated:

@@ -1,9 +1,18 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
+import os
+import warnings
+from contextlib import asynccontextmanager, closing
 from importlib.metadata import PackageNotFoundError
 from typing import Any, Dict
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
+
+from aiobotocore.session import get_session as get_async_session
+from aiobotocore.stub import AioStubber
+from botocore.session import get_session
+from botocore.stub import Stubber
 
 from amazon.opentelemetry.distro._aws_attribute_keys import (
     AWS_AUTH_ACCESS_KEY,
@@ -25,6 +34,7 @@ from amazon.opentelemetry.distro._aws_attribute_keys import (
     AWS_REGION,
     AWS_SQS_QUEUE_NAME,
 )
+from amazon.opentelemetry.distro.patches._botocore_patches import _apply_botocore_bedrock_patch
 from amazon.opentelemetry.distro.patches._instrumentation_patch import apply_instrumentation_patches
 from amazon.opentelemetry.distro.semconv._incubating.attributes.gen_ai_attributes import (
     GEN_AI_BROWSER_ID,
@@ -33,9 +43,17 @@ from amazon.opentelemetry.distro.semconv._incubating.attributes.gen_ai_attribute
     GEN_AI_MEMORY_ID,
     GEN_AI_RUNTIME_ID,
 )
-from opentelemetry.instrumentation.botocore import BotocoreInstrumentor
-from opentelemetry.instrumentation.botocore.extensions import _KNOWN_EXTENSIONS, bedrock_utils
+from opentelemetry.instrumentation.botocore import AiobotocoreInstrumentor, BotocoreInstrumentor
+from opentelemetry.instrumentation.botocore.extensions import (
+    _AIOBOTOCORE_EXTENSIONS,
+    _BOTOCORE_EXTENSIONS,
+    bedrock_utils,
+)
+from opentelemetry.instrumentation.environment_variables import OTEL_PYTHON_DISABLED_INSTRUMENTATIONS
 from opentelemetry.propagate import get_global_textmap
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.semconv._incubating.attributes.aws_attributes import (
     AWS_BEDROCK_GUARDRAIL_ID,
     AWS_BEDROCK_KNOWLEDGE_BASE_ID,
@@ -161,72 +179,61 @@ class TestInstrumentationPatch(TestCase):
         self._reset_mocks()
         self._test_starlette_installed_flag()
         self._reset_mocks()
-        self._test_enhanced_code_attributes_patches()
-        self._reset_mocks()
-        self._test_flask_installed_flag()
-        self._reset_mocks()
-        self._test_fastapi_installed_flag()
-        self._reset_mocks()
-        self._test_django_installed_flag()
-        self._reset_mocks()
-        self._test_celery_installed_flag()
-        self._reset_mocks()
-        self._test_pika_installed_flag()
-        self._reset_mocks()
-        self._test_aio_pika_installed_flag()
-        self._reset_mocks()
 
     def _test_unpatched_botocore_instrumentation(self):
         # Kinesis
-        self.assertFalse("kinesis" in _KNOWN_EXTENSIONS, "Upstream has added a Kinesis extension")
+        self.assertFalse("kinesis" in _BOTOCORE_EXTENSIONS, "Upstream has added a Kinesis extension")
 
         # S3
-        self.assertFalse("s3" in _KNOWN_EXTENSIONS, "Upstream has added a S3 extension")
+        self.assertFalse("s3" in _BOTOCORE_EXTENSIONS, "Upstream has added a S3 extension")
 
         # SQS
-        self.assertTrue("sqs" in _KNOWN_EXTENSIONS, "Upstream has removed the SQS extension")
+        self.assertTrue("sqs" in _BOTOCORE_EXTENSIONS, "Upstream has removed the SQS extension")
 
         # Bedrock
-        self.assertFalse("bedrock" in _KNOWN_EXTENSIONS, "Upstream has added a Bedrock extension")
+        self.assertFalse("bedrock" in _BOTOCORE_EXTENSIONS, "Upstream has added a Bedrock extension")
 
         # Bedrock Agent
-        self.assertFalse("bedrock-agent" in _KNOWN_EXTENSIONS, "Upstream has added a Bedrock Agent extension")
+        self.assertFalse("bedrock-agent" in _BOTOCORE_EXTENSIONS, "Upstream has added a Bedrock Agent extension")
 
         # Bedrock Agent Runtime
         self.assertFalse(
-            "bedrock-agent-runtime" in _KNOWN_EXTENSIONS, "Upstream has added a Bedrock Agent Runtime extension"
+            "bedrock-agent-runtime" in _BOTOCORE_EXTENSIONS, "Upstream has added a Bedrock Agent Runtime extension"
         )
 
         # Bedrock AgentCore
-        self.assertFalse("bedrock-agentcore" in _KNOWN_EXTENSIONS, "Upstream has added a Bedrock AgentCore extension")
+        self.assertFalse(
+            "bedrock-agentcore" in _BOTOCORE_EXTENSIONS, "Upstream has added a Bedrock AgentCore extension"
+        )
 
         # Bedrock AgentCore Control
         self.assertFalse(
-            "bedrock-agentcore-control" in _KNOWN_EXTENSIONS, "Upstream has added a Bedrock AgentCore Control extension"
+            "bedrock-agentcore-control" in _BOTOCORE_EXTENSIONS,
+            "Upstream has added a Bedrock AgentCore Control extension",
         )
 
         # BedrockRuntime
-        self.assertTrue("bedrock-runtime" in _KNOWN_EXTENSIONS, "Upstream has added a bedrock-runtime extension")
+        self.assertTrue("bedrock-runtime" in _BOTOCORE_EXTENSIONS, "Upstream has added a bedrock-runtime extension")
 
         # SecretsManager
-        self.assertTrue("secretsmanager" in _KNOWN_EXTENSIONS, "Upstream has removed the SecretsManager extension")
+        self.assertTrue("secretsmanager" in _BOTOCORE_EXTENSIONS, "Upstream has removed the SecretsManager extension")
 
         # SNS
-        self.assertTrue("sns" in _KNOWN_EXTENSIONS, "Upstream has removed the SNS extension")
+        self.assertTrue("sns" in _BOTOCORE_EXTENSIONS, "Upstream has removed the SNS extension")
 
         # StepFunctions
-        self.assertTrue("stepfunctions" in _KNOWN_EXTENSIONS, "Upstream has removed the StepFunctions extension")
+        self.assertTrue("stepfunctions" in _BOTOCORE_EXTENSIONS, "Upstream has removed the StepFunctions extension")
 
         # Lambda
-        self.assertTrue("lambda" in _KNOWN_EXTENSIONS, "Upstream has removed the Lambda extension")
+        self.assertTrue("lambda" in _BOTOCORE_EXTENSIONS, "Upstream has removed the Lambda extension")
 
         # DynamoDB
-        self.assertTrue("dynamodb" in _KNOWN_EXTENSIONS, "Upstream has removed a DynamoDB extension")
+        self.assertTrue("dynamodb" in _BOTOCORE_EXTENSIONS, "Upstream has removed a DynamoDB extension")
 
     # pylint: disable=too-many-statements, too-many-locals
     def _test_patched_botocore_instrumentation(self):
         # Kinesis
-        self.assertTrue("kinesis" in _KNOWN_EXTENSIONS)
+        self.assertTrue("kinesis" in _BOTOCORE_EXTENSIONS)
         kinesis_attributes: Dict[str, str] = _do_extract_kinesis_attributes()
         self.assertTrue(AWS_KINESIS_STREAM_NAME in kinesis_attributes)
         self.assertEqual(kinesis_attributes[AWS_KINESIS_STREAM_NAME], _STREAM_NAME)
@@ -234,13 +241,13 @@ class TestInstrumentationPatch(TestCase):
         self.assertEqual(kinesis_attributes[AWS_KINESIS_STREAM_ARN], _STREAM_ARN)
 
         # S3
-        self.assertTrue("s3" in _KNOWN_EXTENSIONS)
+        self.assertTrue("s3" in _BOTOCORE_EXTENSIONS)
         s3_attributes: Dict[str, str] = _do_extract_s3_attributes()
         self.assertTrue(AWS_S3_BUCKET in s3_attributes)
         self.assertEqual(s3_attributes[AWS_S3_BUCKET], _BUCKET_NAME)
 
         # SQS
-        self.assertTrue("sqs" in _KNOWN_EXTENSIONS)
+        self.assertTrue("sqs" in _BOTOCORE_EXTENSIONS)
         sqs_attributes: Dict[str, str] = _do_extract_sqs_attributes()
         self.assertTrue(AWS_SQS_QUEUE_URL in sqs_attributes)
         self.assertEqual(sqs_attributes[AWS_SQS_QUEUE_URL], _QUEUE_URL)
@@ -249,6 +256,9 @@ class TestInstrumentationPatch(TestCase):
 
         # Bedrock
         self._test_patched_bedrock_instrumentation()
+        for use_async in (False, True):
+            with self.subTest(async_sdk=use_async):
+                asyncio.run(self._test_apply_botocore_bedrock_patch_disables_spans_when_env_is_set(use_async))
 
         # Bedrock Agent Operation
         self._test_patched_bedrock_agent_instrumentation()
@@ -264,7 +274,7 @@ class TestInstrumentationPatch(TestCase):
         self._test_patched_from_converse_with_malformed_response()
 
         # Bedrock Agent Runtime
-        self.assertTrue("bedrock-agent-runtime" in _KNOWN_EXTENSIONS)
+        self.assertTrue("bedrock-agent-runtime" in _BOTOCORE_EXTENSIONS)
         bedrock_agent_runtime_attributes: Dict[str, str] = _do_extract_attributes_bedrock("bedrock-agent-runtime")
         self.assertEqual(len(bedrock_agent_runtime_attributes), 2)
         self.assertEqual(bedrock_agent_runtime_attributes[AWS_BEDROCK_AGENT_ID], _BEDROCK_AGENT_ID)
@@ -273,8 +283,8 @@ class TestInstrumentationPatch(TestCase):
         self.assertEqual(len(bedrock_agent_runtime_sucess_attributes), 0)
 
         # Bedrock AgentCore
-        self.assertTrue("bedrock-agentcore" in _KNOWN_EXTENSIONS)
-        self.assertTrue("bedrock-agentcore-control" in _KNOWN_EXTENSIONS)
+        self.assertTrue("bedrock-agentcore" in _BOTOCORE_EXTENSIONS)
+        self.assertTrue("bedrock-agentcore-control" in _BOTOCORE_EXTENSIONS)
 
         _do_extract_bedrock_agentcore_attributes, _do_on_success_bedrock_agentcore = _do_bedrock_agentcore_tests()
         bedrock_agentcore_attributes: Dict[str, str] = _do_extract_bedrock_agentcore_attributes()
@@ -314,10 +324,10 @@ class TestInstrumentationPatch(TestCase):
         self.assertEqual(name_success_attrs[AWS_AUTH_CREDENTIAL_PROVIDER], _AGENTCORE_CREDENTIAL_PROVIDER_NAME)
 
         # BedrockRuntime
-        self.assertTrue("bedrock-runtime" in _KNOWN_EXTENSIONS)
+        self.assertTrue("bedrock-runtime" in _BOTOCORE_EXTENSIONS)
 
         # SecretsManager
-        self.assertTrue("secretsmanager" in _KNOWN_EXTENSIONS)
+        self.assertTrue("secretsmanager" in _BOTOCORE_EXTENSIONS)
         secretsmanager_attributes: Dict[str, str] = _do_extract_secretsmanager_attributes()
         self.assertTrue(AWS_SECRETSMANAGER_SECRET_ARN in secretsmanager_attributes)
         self.assertEqual(secretsmanager_attributes[AWS_SECRETSMANAGER_SECRET_ARN], _SECRET_ARN)
@@ -326,13 +336,13 @@ class TestInstrumentationPatch(TestCase):
         self.assertEqual(secretsmanager_success_attributes[AWS_SECRETSMANAGER_SECRET_ARN], _SECRET_ARN)
 
         # SNS
-        self.assertTrue("sns" in _KNOWN_EXTENSIONS)
+        self.assertTrue("sns" in _BOTOCORE_EXTENSIONS)
         sns_attributes: Dict[str, str] = _do_extract_sns_attributes()
         self.assertTrue(AWS_SNS_TOPIC_ARN in sns_attributes)
         self.assertEqual(sns_attributes[AWS_SNS_TOPIC_ARN], _TOPIC_ARN)
 
         # StepFunctions
-        self.assertTrue("stepfunctions" in _KNOWN_EXTENSIONS)
+        self.assertTrue("stepfunctions" in _BOTOCORE_EXTENSIONS)
         stepfunctions_attributes: Dict[str, str] = _do_extract_stepfunctions_attributes()
         self.assertTrue(AWS_STEP_FUNCTIONS_STATE_MACHINE_ARN in stepfunctions_attributes)
         self.assertEqual(stepfunctions_attributes[AWS_STEP_FUNCTIONS_STATE_MACHINE_ARN], _STATE_MACHINE_ARN)
@@ -340,7 +350,7 @@ class TestInstrumentationPatch(TestCase):
         self.assertEqual(stepfunctions_attributes[AWS_STEP_FUNCTIONS_ACTIVITY_ARN], _ACTIVITY_ARN)
 
         # Lambda
-        self.assertTrue("lambda" in _KNOWN_EXTENSIONS)
+        self.assertTrue("lambda" in _BOTOCORE_EXTENSIONS)
         lambda_attributes: Dict[str, str] = _do_extract_lambda_attributes()
         self.assertTrue(AWS_LAMBDA_FUNCTION_NAME in lambda_attributes)
         self.assertEqual(lambda_attributes[AWS_LAMBDA_FUNCTION_NAME], _LAMBDA_FUNCTION_NAME)
@@ -348,7 +358,7 @@ class TestInstrumentationPatch(TestCase):
         self.assertEqual(lambda_attributes[AWS_LAMBDA_RESOURCE_MAPPING_ID], _LAMBDA_SOURCE_MAPPING_ID)
 
         # DynamoDB
-        self.assertTrue("dynamodb" in _KNOWN_EXTENSIONS)
+        self.assertTrue("dynamodb" in _BOTOCORE_EXTENSIONS)
         dynamodb_success_attributes: Dict[str, str] = _do_on_success_dynamodb()
         self.assertTrue(AWS_DYNAMODB_TABLE_ARN in dynamodb_success_attributes)
         self.assertEqual(dynamodb_success_attributes[AWS_DYNAMODB_TABLE_ARN], _TABLE_ARN)
@@ -388,16 +398,22 @@ class TestInstrumentationPatch(TestCase):
 
         with patch(
             "opentelemetry.instrumentation.botocore._determine_call_context", return_value=mock_call_context
-        ), patch("opentelemetry.instrumentation.botocore._find_extension", return_value=mock_extension), patch(
+        ), patch(
+            "opentelemetry.instrumentation.botocore.extensions.registry.ExtensionRegistry.get_extension",
+            return_value=mock_extension,
+        ), patch(
             "opentelemetry.instrumentation.botocore.is_instrumentation_enabled", return_value=True
         ), patch(
             "amazon.opentelemetry.distro.patches._botocore_patches.get_server_attributes", return_value={}
         ), patch(
-            "opentelemetry.instrumentation.botocore.get_tracer", return_value=mock_tracer
+            "opentelemetry.instrumentation.botocore.extensions.registry.ExtensionRegistry.get_tracer",
+            return_value=mock_tracer,
         ), patch(
-            "opentelemetry.instrumentation.botocore.get_logger", return_value=MagicMock()
+            "opentelemetry.instrumentation.botocore.extensions.registry.ExtensionRegistry.get_logger",
+            return_value=MagicMock(),
         ), patch(
-            "opentelemetry.instrumentation.botocore.get_meter", return_value=MagicMock()
+            "opentelemetry.instrumentation.botocore.extensions.registry.ExtensionRegistry.get_metrics",
+            return_value={},
         ):
             instrumentor = BotocoreInstrumentor()
             instrumentor.instrument()
@@ -408,6 +424,96 @@ class TestInstrumentationPatch(TestCase):
             self.assertIn(AWS_AUTH_REGION, initial_attributes)
             self.assertEqual(initial_attributes[AWS_AUTH_REGION], "us-west-2")
             instrumentor.uninstrument()
+
+    # TODO: Remove this temporary Bedrock disable test once upstream PR #5266 is merged
+    # and we've consumed the upstream change: https://github.com/open-telemetry/opentelemetry-python-contrib/pull/5266
+    # pylint: disable=too-many-locals
+    async def _test_apply_botocore_bedrock_patch_disables_spans_when_env_is_set(self, use_async):
+        context = MagicMock(operation="ConverseStream")  # This test should fail once the upstream migration begins.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            extension = _BOTOCORE_EXTENSIONS["bedrock-runtime"]()(context)
+            self.assertFalse(extension.should_end_span_on_exit())
+
+        exporter = InMemorySpanExporter()
+        started_spans = []
+        provider = TracerProvider()
+        processor = SimpleSpanProcessor(exporter)
+        # Record starts too so a broken streaming gate fails even if its span never ends.
+        processor.on_start = lambda span, parent_context=None: started_spans.append(span)
+        provider.add_span_processor(processor)
+        session = get_async_session() if use_async else get_session()
+        session.set_credentials("test-access-key", "test-secret-key")
+
+        @asynccontextmanager
+        async def create_client(service):
+            if use_async:
+                async with session.create_client(service, region_name="us-east-1") as client:
+                    yield client
+            else:
+                with closing(session.create_client(service, region_name="us-east-1")) as client:
+                    yield client
+
+        async def call(api, **params):
+            result = api(**params)
+            return await result if use_async else result
+
+        async with create_client("bedrock-runtime") as runtime, create_client("bedrock-agent-runtime") as agents:
+            converse_params = {
+                "modelId": "amazon.nova-lite-v1:0",
+                "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+            }
+            model_params = {"modelId": "amazon.nova-lite-v1:0", "body": b"{}"}
+            converse_response = {
+                "output": {"message": {"role": "assistant", "content": [{"text": "Hello"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                "metrics": {"latencyMs": 1},
+            }
+            stubber_class = AioStubber if use_async else Stubber
+            runtime_stubber = stubber_class(runtime)
+            runtime_stubber.add_response("converse", converse_response, converse_params)
+            runtime_stubber.add_response("converse_stream", {"stream": {}}, converse_params)
+            runtime_stubber.add_response(
+                "invoke_model", {"body": b"{}", "contentType": "application/json"}, model_params
+            )
+            runtime_stubber.add_response(
+                "invoke_model_with_response_stream", {"body": {}, "contentType": "application/json"}, model_params
+            )
+            agents_stubber = stubber_class(agents)
+            agents_stubber.add_response(
+                "invoke_agent", {"completion": {}, "contentType": "application/json", "sessionId": "test-session"}
+            )
+            agents_stubber.add_response("retrieve", {"retrievalResults": []})
+
+            instrumentor = AiobotocoreInstrumentor() if use_async else BotocoreInstrumentor()
+            with runtime_stubber, agents_stubber, patch.dict(
+                os.environ, {OTEL_PYTHON_DISABLED_INSTRUMENTATIONS: "bedrock"}
+            ), patch.dict(_BOTOCORE_EXTENSIONS), patch.dict(_AIOBOTOCORE_EXTENSIONS):
+                try:
+                    _apply_botocore_bedrock_patch()
+                    instrumentor.instrument(tracer_provider=provider)
+                    self.assertTrue(instrumentor.is_instrumented_by_opentelemetry)
+                    await call(runtime.converse, **converse_params)
+                    await call(runtime.converse_stream, **converse_params)
+                    await call(runtime.invoke_model, **model_params)
+                    await call(runtime.invoke_model_with_response_stream, **model_params)
+                    await call(
+                        agents.invoke_agent,
+                        agentId="1234567890",
+                        agentAliasId="1234567890",
+                        sessionId="test-session",
+                        inputText="Hello",
+                    )
+                    await call(agents.retrieve, knowledgeBaseId="1234567890", retrievalQuery={"text": "Hello"})
+
+                    runtime_stubber.assert_no_pending_responses()
+                    agents_stubber.assert_no_pending_responses()
+                    self.assertEqual(started_spans, [])
+                    self.assertEqual(exporter.get_finished_spans(), ())
+                finally:
+                    instrumentor.uninstrument()
+                    provider.shutdown()
 
     def _test_patched_api_call_with_no_credentials(self):
         # Create mocks
@@ -436,16 +542,22 @@ class TestInstrumentationPatch(TestCase):
 
         with patch(
             "opentelemetry.instrumentation.botocore._determine_call_context", return_value=mock_call_context
-        ), patch("opentelemetry.instrumentation.botocore._find_extension", return_value=mock_extension), patch(
+        ), patch(
+            "opentelemetry.instrumentation.botocore.extensions.registry.ExtensionRegistry.get_extension",
+            return_value=mock_extension,
+        ), patch(
             "opentelemetry.instrumentation.botocore.is_instrumentation_enabled", return_value=True
         ), patch(
             "amazon.opentelemetry.distro.patches._botocore_patches.get_server_attributes", return_value={}
         ), patch(
-            "opentelemetry.instrumentation.botocore.get_tracer", return_value=mock_tracer
+            "opentelemetry.instrumentation.botocore.extensions.registry.ExtensionRegistry.get_tracer",
+            return_value=mock_tracer,
         ), patch(
-            "opentelemetry.instrumentation.botocore.get_logger", return_value=MagicMock()
+            "opentelemetry.instrumentation.botocore.extensions.registry.ExtensionRegistry.get_logger",
+            return_value=MagicMock(),
         ), patch(
-            "opentelemetry.instrumentation.botocore.get_meter", return_value=MagicMock()
+            "opentelemetry.instrumentation.botocore.extensions.registry.ExtensionRegistry.get_metrics",
+            return_value={},
         ):
             instrumentor = BotocoreInstrumentor()
             instrumentor.instrument()
@@ -484,16 +596,22 @@ class TestInstrumentationPatch(TestCase):
 
         with patch(
             "opentelemetry.instrumentation.botocore._determine_call_context", return_value=mock_call_context
-        ), patch("opentelemetry.instrumentation.botocore._find_extension", return_value=mock_extension), patch(
+        ), patch(
+            "opentelemetry.instrumentation.botocore.extensions.registry.ExtensionRegistry.get_extension",
+            return_value=mock_extension,
+        ), patch(
             "opentelemetry.instrumentation.botocore.is_instrumentation_enabled", return_value=True
         ), patch(
             "amazon.opentelemetry.distro.patches._botocore_patches.get_server_attributes", return_value={}
         ), patch(
-            "opentelemetry.instrumentation.botocore.get_tracer", return_value=mock_tracer
+            "opentelemetry.instrumentation.botocore.extensions.registry.ExtensionRegistry.get_tracer",
+            return_value=mock_tracer,
         ), patch(
-            "opentelemetry.instrumentation.botocore.get_logger", return_value=MagicMock()
+            "opentelemetry.instrumentation.botocore.extensions.registry.ExtensionRegistry.get_logger",
+            return_value=MagicMock(),
         ), patch(
-            "opentelemetry.instrumentation.botocore.get_meter", return_value=MagicMock()
+            "opentelemetry.instrumentation.botocore.extensions.registry.ExtensionRegistry.get_metrics",
+            return_value={},
         ):
             instrumentor = BotocoreInstrumentor()
             instrumentor.instrument()
@@ -745,7 +863,7 @@ class TestInstrumentationPatch(TestCase):
     def _test_patched_bedrock_agent_instrumentation(self):
         """For bedrock-agent service, both extract_attributes and on_success provides attributes,
         the attributes depend on the API being invoked."""
-        self.assertTrue("bedrock-agent" in _KNOWN_EXTENSIONS)
+        self.assertTrue("bedrock-agent" in _BOTOCORE_EXTENSIONS)
         operation_to_expected_attribute = {
             "CreateAgentActionGroup": (AWS_BEDROCK_AGENT_ID, _BEDROCK_AGENT_ID),
             "CreateAgentAlias": (AWS_BEDROCK_AGENT_ID, _BEDROCK_AGENT_ID),
@@ -851,9 +969,7 @@ class TestInstrumentationPatch(TestCase):
         """Test that starlette patches are only applied when starlette is installed."""
         with patch(
             "amazon.opentelemetry.distro.patches._starlette_patches._apply_starlette_instrumentation_patches"
-        ) as mock_apply_version_patches, patch(
-            "amazon.opentelemetry.distro.patches._starlette_patches._apply_starlette_code_attributes_patch"
-        ) as mock_apply_code_patches:
+        ) as mock_apply_patches:
             # Test when starlette is not installed
             with patch(
                 "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=False
@@ -862,11 +978,9 @@ class TestInstrumentationPatch(TestCase):
                 # Check that is_installed was called for starlette
                 mock_is_installed.assert_any_call("starlette")
                 # Patches should not be applied when starlette is not installed
-                mock_apply_version_patches.assert_not_called()
-                mock_apply_code_patches.assert_not_called()
+                mock_apply_patches.assert_not_called()
 
-            mock_apply_version_patches.reset_mock()
-            mock_apply_code_patches.reset_mock()
+            mock_apply_patches.reset_mock()
 
             # Test when starlette is installed
             with patch(
@@ -875,302 +989,6 @@ class TestInstrumentationPatch(TestCase):
                 apply_instrumentation_patches()
                 # Check that is_installed was called for starlette
                 mock_is_installed.assert_any_call("starlette")
-                # Version patches should always be applied when starlette is installed
-                mock_apply_version_patches.assert_called()
-                # Code attributes patches should only be applied if enhanced code attributes is enabled
-                # We don't test that specific condition here as it depends on configuration
-
-    def _test_enhanced_code_attributes_patches(self):
-        """Test enhanced code attributes patches are applied correctly."""
-        with patch(
-            "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes", return_value=True
-        ) as mock_enhanced_code_attrs, patch(
-            "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-        ) as mock_is_installed:
-            # Mock all the patch application functions
-            with patch(
-                "amazon.opentelemetry.distro.patches._starlette_patches._apply_starlette_code_attributes_patch"
-            ) as mock_starlette_patch, patch(
-                "amazon.opentelemetry.distro.patches._flask_patches._apply_flask_instrumentation_patches"
-            ) as mock_flask_patch, patch(
-                "amazon.opentelemetry.distro.patches._fastapi_patches._apply_fastapi_instrumentation_patches"
-            ) as mock_fastapi_patch, patch(
-                "amazon.opentelemetry.distro.patches._django_patches._apply_django_instrumentation_patches"
-            ) as mock_django_patch, patch(
-                "amazon.opentelemetry.distro.patches._celery_patches._apply_celery_instrumentation_patches"
-            ) as mock_celery_patch, patch(
-                "amazon.opentelemetry.distro.patches._pika_patches._apply_pika_instrumentation_patches"
-            ) as mock_pika_patch, patch(
-                "amazon.opentelemetry.distro.patches._aio_pika_patches._apply_aio_pika_instrumentation_patches"
-            ) as mock_aio_pika_patch:
-
-                apply_instrumentation_patches()
-
-                # Verify enhanced code attributes check was called
-                mock_enhanced_code_attrs.assert_called()
-
-                # Verify all library installation checks were called
-                mock_is_installed.assert_any_call("starlette")
-                mock_is_installed.assert_any_call("flask")
-                mock_is_installed.assert_any_call("fastapi")
-                mock_is_installed.assert_any_call("django")
-                mock_is_installed.assert_any_call("celery")
-                mock_is_installed.assert_any_call("pika")
-                mock_is_installed.assert_any_call("aio-pika")
-
-                # Verify all patches were applied since all libraries are "installed"
-                mock_starlette_patch.assert_called()
-                mock_flask_patch.assert_called()
-                mock_fastapi_patch.assert_called()
-                mock_django_patch.assert_called()
-                mock_celery_patch.assert_called()
-                mock_pika_patch.assert_called()
-                mock_aio_pika_patch.assert_called()
-
-    def _test_flask_installed_flag(self):
-        """Test that flask patches are only applied when flask is installed and enhanced code attributes is enabled."""
-        with patch(
-            "amazon.opentelemetry.distro.patches._flask_patches._apply_flask_instrumentation_patches"
-        ) as mock_apply_patches:
-            # Test when flask is not installed
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=False
-            ) as mock_is_installed, patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=True,
-            ):
-                apply_instrumentation_patches()
-                mock_is_installed.assert_any_call("flask")
-                mock_apply_patches.assert_not_called()
-
-            mock_apply_patches.reset_mock()
-
-            # Test when flask is installed but enhanced code attributes is disabled
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-            ), patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=False,
-            ):
-                apply_instrumentation_patches()
-                mock_apply_patches.assert_not_called()
-
-            mock_apply_patches.reset_mock()
-
-            # Test when flask is installed and enhanced code attributes is enabled
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-            ) as mock_is_installed, patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=True,
-            ):
-                apply_instrumentation_patches()
-                mock_is_installed.assert_any_call("flask")
-                mock_apply_patches.assert_called()
-
-    def _test_fastapi_installed_flag(self):
-        """When fastapi is installed and enhanced code attributes is enabled."""
-        with patch(
-            "amazon.opentelemetry.distro.patches._fastapi_patches._apply_fastapi_instrumentation_patches"
-        ) as mock_apply_patches:
-            # Test when fastapi is not installed
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=False
-            ) as mock_is_installed, patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=True,
-            ):
-                apply_instrumentation_patches()
-                mock_is_installed.assert_any_call("fastapi")
-                mock_apply_patches.assert_not_called()
-
-            mock_apply_patches.reset_mock()
-
-            # Test when fastapi is installed but enhanced code attributes is disabled
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-            ), patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=False,
-            ):
-                apply_instrumentation_patches()
-                mock_apply_patches.assert_not_called()
-
-            mock_apply_patches.reset_mock()
-
-            # Test when fastapi is installed and enhanced code attributes is enabled
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-            ) as mock_is_installed, patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=True,
-            ):
-                apply_instrumentation_patches()
-                mock_is_installed.assert_any_call("fastapi")
-                mock_apply_patches.assert_called()
-
-    def _test_django_installed_flag(self):
-        """When django is installed and enhanced code attributes is enabled."""
-        with patch(
-            "amazon.opentelemetry.distro.patches._django_patches._apply_django_instrumentation_patches"
-        ) as mock_apply_patches:
-            # Test when django is not installed
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=False
-            ) as mock_is_installed, patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=True,
-            ):
-                apply_instrumentation_patches()
-                mock_is_installed.assert_any_call("django")
-                mock_apply_patches.assert_not_called()
-
-            mock_apply_patches.reset_mock()
-
-            # Test when django is installed but enhanced code attributes is disabled
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-            ), patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=False,
-            ):
-                apply_instrumentation_patches()
-                mock_apply_patches.assert_not_called()
-
-            mock_apply_patches.reset_mock()
-
-            # Test when django is installed and enhanced code attributes is enabled
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-            ) as mock_is_installed, patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=True,
-            ):
-                apply_instrumentation_patches()
-                mock_is_installed.assert_any_call("django")
-                mock_apply_patches.assert_called()
-
-    def _test_celery_installed_flag(self):
-        """When celery is installed and enhanced code attributes is enabled."""
-        with patch(
-            "amazon.opentelemetry.distro.patches._celery_patches._apply_celery_instrumentation_patches"
-        ) as mock_apply_patches:
-            # Test when celery is not installed
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=False
-            ) as mock_is_installed, patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=True,
-            ):
-                apply_instrumentation_patches()
-                mock_is_installed.assert_any_call("celery")
-                mock_apply_patches.assert_not_called()
-
-            mock_apply_patches.reset_mock()
-
-            # Test when celery is installed but enhanced code attributes is disabled
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-            ), patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=False,
-            ):
-                apply_instrumentation_patches()
-                mock_apply_patches.assert_not_called()
-
-            mock_apply_patches.reset_mock()
-
-            # Test when celery is installed and enhanced code attributes is enabled
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-            ) as mock_is_installed, patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=True,
-            ):
-                apply_instrumentation_patches()
-                mock_is_installed.assert_any_call("celery")
-                mock_apply_patches.assert_called()
-
-    def _test_pika_installed_flag(self):
-        """Test that pika patches are only applied when pika is installed and enhanced code attributes is enabled."""
-        with patch(
-            "amazon.opentelemetry.distro.patches._pika_patches._apply_pika_instrumentation_patches"
-        ) as mock_apply_patches:
-            # Test when pika is not installed
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=False
-            ) as mock_is_installed, patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=True,
-            ):
-                apply_instrumentation_patches()
-                mock_is_installed.assert_any_call("pika")
-                mock_apply_patches.assert_not_called()
-
-            mock_apply_patches.reset_mock()
-
-            # Test when pika is installed but enhanced code attributes is disabled
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-            ), patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=False,
-            ):
-                apply_instrumentation_patches()
-                mock_apply_patches.assert_not_called()
-
-            mock_apply_patches.reset_mock()
-
-            # Test when pika is installed and enhanced code attributes is enabled
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-            ) as mock_is_installed, patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=True,
-            ):
-                apply_instrumentation_patches()
-                mock_is_installed.assert_any_call("pika")
-                mock_apply_patches.assert_called()
-
-    def _test_aio_pika_installed_flag(self):
-        """When aio-pika is installed and enhanced code attributes is enabled."""
-        with patch(
-            "amazon.opentelemetry.distro.patches._aio_pika_patches._apply_aio_pika_instrumentation_patches"
-        ) as mock_apply_patches:
-            # Test when aio-pika is not installed
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=False
-            ) as mock_is_installed, patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=True,
-            ):
-                apply_instrumentation_patches()
-                mock_is_installed.assert_any_call("aio-pika")
-                mock_apply_patches.assert_not_called()
-
-            mock_apply_patches.reset_mock()
-
-            # Test when aio-pika is installed but enhanced code attributes is disabled
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-            ), patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=False,
-            ):
-                apply_instrumentation_patches()
-                mock_apply_patches.assert_not_called()
-
-            mock_apply_patches.reset_mock()
-
-            # Test when aio-pika is installed and enhanced code attributes is enabled
-            with patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_installed", return_value=True
-            ) as mock_is_installed, patch(
-                "amazon.opentelemetry.distro.patches._instrumentation_patch.is_enhanced_code_attributes",
-                return_value=True,
-            ):
-                apply_instrumentation_patches()
-                mock_is_installed.assert_any_call("aio-pika")
                 mock_apply_patches.assert_called()
 
     def _reset_mocks(self):
@@ -1286,7 +1104,7 @@ def _do_extract_attributes(service_name: str, params: Dict[str, Any], operation:
     if operation:
         mock_call_context.operation = operation
     attributes: Dict[str, str] = {}
-    sqs_extension = _KNOWN_EXTENSIONS[service_name]()(mock_call_context)
+    sqs_extension = _BOTOCORE_EXTENSIONS[service_name]()(mock_call_context)
     sqs_extension.extract_attributes(attributes)
     return attributes
 
@@ -1316,7 +1134,7 @@ def _do_on_success(
     if params:
         mock_call_context.params = params
 
-    extension = _KNOWN_EXTENSIONS[service_name]()(mock_call_context)
+    extension = _BOTOCORE_EXTENSIONS[service_name]()(mock_call_context)
     extension.on_success(span_mock, result, mock_instrumentor_context)
 
     return span_attributes

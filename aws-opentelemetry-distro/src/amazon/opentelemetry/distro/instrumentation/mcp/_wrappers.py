@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
-import os
 from contextlib import asynccontextmanager
 from contextvars import Token
 from typing import Any, Callable, Coroutine, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
-from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils import serialize_to_json_string
+from amazon.opentelemetry.distro._utils import get_env, is_agent_observability_enabled
+from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils import to_tool_attribute_value
 from opentelemetry import context, trace
 from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 from opentelemetry.propagate import get_global_textmap
@@ -37,10 +37,13 @@ from opentelemetry.trace import SpanKind, Status, StatusCode
 
 _LOG = logging.getLogger(__name__)
 
+AWS_INSTRUMENTATION_MCP_SUPPRESS_HTTP_INSTRUMENTATION = "AWS_INSTRUMENTATION_MCP_SUPPRESS_HTTP_INSTRUMENTATION"
+# Legacy: use AWS_INSTRUMENTATION_MCP_SUPPRESS_HTTP_INSTRUMENTATION.
 OTEL_MCP_SUPPRESS_HTTP_INSTRUMENTATION = "OTEL_MCP_SUPPRESS_HTTP_INSTRUMENTATION"
 
 # Context key for storing client transport metadata alongside the session span.
-_TRANSPORT_KEY = context.create_key("mcp_client_transport")
+_CLIENT_TRANSPORT_INFO_ATTR = "_otel_mcp_client_transport_info"
+_CLIENT_TRANSPORT_INFO_KEY = context.create_key(_CLIENT_TRANSPORT_INFO_ATTR)
 
 
 class McpWrapper:
@@ -58,11 +61,16 @@ class McpWrapper:
         self._tracer = tracer
         self._propagators = kwargs.get("propagators") or get_global_textmap()
         self._should_suppress_http_spans = (
-            os.environ.get(OTEL_MCP_SUPPRESS_HTTP_INSTRUMENTATION, "true").lower() == "true"
+            get_env(
+                AWS_INSTRUMENTATION_MCP_SUPPRESS_HTTP_INSTRUMENTATION,
+                OTEL_MCP_SUPPRESS_HTTP_INSTRUMENTATION,
+                "true",
+            ).lower()
+            == "true"
         )
+        self._agent_observability_enabled = is_agent_observability_enabled()
 
-    @staticmethod
-    def _should_suppress_mcp_span(message: Any) -> bool:
+    def _should_suppress_mcp_span(self, message: Any) -> bool:
         from mcp import types  # pylint: disable=import-outside-toplevel
 
         if isinstance(
@@ -70,10 +78,20 @@ class McpWrapper:
         ):
             message = message.root
         # noisy spans most of the time
-        return isinstance(message, (types.InitializeRequest, types.InitializedNotification))
+        if isinstance(message, (types.InitializeRequest, types.InitializedNotification)):
+            return True
+        # MCP servers hosted on AgentCore get frequent /ping health checks
+        if self._agent_observability_enabled and isinstance(message, types.PingRequest):
+            return True
+        return False
 
     @staticmethod
-    def _set_mcp_attributes(span: trace.Span, message: Any, request_id: Optional[int]) -> None:
+    def _set_mcp_attributes(
+        span: trace.Span,
+        message: Any,
+        request_id: Optional[int],
+        client_transport_info: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """
         Populate span with MCP semantic convention attributes.
 
@@ -84,6 +102,7 @@ class McpWrapper:
             span: Span to enrich with attributes
             message: MCP message (ClientRequest, ServerRequest, etc.)
             request_id: Request ID if available (None for notifications)
+            client_transport_info: Session transport metadata, if available
         """
         from mcp import types  # pylint: disable=import-outside-toplevel
 
@@ -112,7 +131,7 @@ class McpWrapper:
             if message.params.arguments:
                 span.set_attribute(
                     GEN_AI_TOOL_CALL_ARGUMENTS,
-                    serialize_to_json_string(message.params.arguments),
+                    to_tool_attribute_value(message.params.arguments),
                 )
 
         elif isinstance(message, types.GetPromptRequest):
@@ -136,9 +155,8 @@ class McpWrapper:
         else:
             span.update_name(create_mcp_span_name(str(message.method)))
 
-        transport_info = context.get_value(_TRANSPORT_KEY)
-        if isinstance(transport_info, dict):
-            for key, value in transport_info.items():
+        if isinstance(client_transport_info, dict):
+            for key, value in client_transport_info.items():
                 span.set_attribute(key, value)
 
     @staticmethod
@@ -150,7 +168,7 @@ class McpWrapper:
 
         if isinstance(message, types.CallToolRequest) and result is not None:
             try:
-                span.set_attribute(GEN_AI_TOOL_CALL_RESULT, serialize_to_json_string(result))
+                span.set_attribute(GEN_AI_TOOL_CALL_RESULT, to_tool_attribute_value(result))
                 if hasattr(result, "isError") and result.isError:
                     span.set_attribute(ERROR_TYPE, "tool_error")
                     span.set_status(Status(StatusCode.ERROR))
@@ -162,23 +180,35 @@ class McpWrapper:
     @staticmethod
     def _set_error_attrs(span: trace.Span, exc: Exception) -> None:
         """Set error attributes on span from exception."""
-        span.set_status(Status(StatusCode.ERROR, str(exc)))
-        span.record_exception(exc)
-        span.set_attribute(ERROR_TYPE, type(exc).__name__)
-
         try:
-            from mcp.shared.exceptions import McpError  # pylint: disable=import-outside-toplevel
+            span.set_status(Status(StatusCode.ERROR, str(exc)))
+            span.record_exception(exc)
+            span.set_attribute(ERROR_TYPE, type(exc).__name__)
 
-            if isinstance(exc, McpError):
-                span.set_attribute(RPC_RESPONSE_STATUS_CODE, str(exc.error.code))
-        except ImportError:
-            pass
+            try:
+                from mcp.shared.exceptions import McpError  # pylint: disable=import-outside-toplevel
+
+                if isinstance(exc, McpError):
+                    span.set_attribute(RPC_RESPONSE_STATUS_CODE, str(exc.error.code))
+            except ImportError:
+                pass
+        except Exception:  # pylint: disable=broad-exception-caught
+            _LOG.debug("Failed to record MCP span error", exc_info=True)
 
 
 class ClientWrapper(McpWrapper):
     """
     Wrapper for MCP client-side operations.
     """
+
+    @staticmethod
+    def wrap_client_session_init(wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any) -> Any:
+        transport_info = context.get_value(_CLIENT_TRANSPORT_INFO_KEY)
+        result = wrapped(*args, **kwargs)
+        if isinstance(transport_info, dict):
+            # Keep the transport's dictionary so session ID updates remain visible.
+            setattr(instance, _CLIENT_TRANSPORT_INFO_ATTR, transport_info)
+        return result
 
     def wrap_session_send(
         self,
@@ -228,7 +258,9 @@ class ClientWrapper(McpWrapper):
                 message_json["params"]["_meta"].update(carrier)
 
                 request_id = getattr(instance, "_request_id", None)
-                self._set_mcp_attributes(span, message, request_id)
+                self._set_mcp_attributes(
+                    span, message, request_id, getattr(instance, _CLIENT_TRANSPORT_INFO_ATTR, None)
+                )
 
                 modified_message = message.model_validate(message_json)
                 new_args = (modified_message,) + args[1:]
@@ -253,6 +285,9 @@ class ClientWrapper(McpWrapper):
             try:
                 async with wrapped(*args, **kwargs) as streams:
                     yield streams
+            except Exception as exc:
+                self._set_error_attrs(session_span, exc)
+                raise
             finally:
                 session_span.end()
                 context.detach(token)
@@ -265,13 +300,12 @@ class ClientWrapper(McpWrapper):
         async def wrapper():
             url = args[0] if args else kwargs.get("url", "")
             parsed = urlparse(url)
-            session_span, token = self._start_mcp_session_span(
-                {
-                    NETWORK_TRANSPORT: NetworkTransportValues.TCP.value,
-                    SERVER_ADDRESS: parsed.hostname,
-                    SERVER_PORT: parsed.port or (443 if parsed.scheme == "https" else 80),
-                }
-            )
+            transport_info = {
+                NETWORK_TRANSPORT: NetworkTransportValues.TCP.value,
+                SERVER_ADDRESS: parsed.hostname,
+                SERVER_PORT: parsed.port or (443 if parsed.scheme == "https" else 80),
+            }
+            session_span, token = self._start_mcp_session_span(transport_info)
             try:
                 if self._should_suppress_http_spans:
                     with suppress_http_instrumentation():
@@ -280,11 +314,40 @@ class ClientWrapper(McpWrapper):
                 else:
                     async with wrapped(*args, **kwargs) as streams:
                         yield streams
+            except Exception as exc:
+                self._set_error_attrs(session_span, exc)
+                raise
             finally:
+                try:
+                    session_id = transport_info.get(MCP_SESSION_ID)
+                    if session_id:
+                        session_span.set_attribute(MCP_SESSION_ID, session_id)
+                except Exception:  # pylint: disable=broad-exception-caught
+                    _LOG.debug("Failed to record MCP session ID", exc_info=True)
                 session_span.end()
                 context.detach(token)
 
         return wrapper()
+
+    def wrap_prepare_headers(self, wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any) -> Any:
+        """Wrap ``StreamableHTTPTransport._prepare_headers`` to inject W3C trace context.
+
+        ``_prepare_headers`` runs inside ``_handle_post_request``, which our
+        ``wrap_handle_post_request`` wrapper has already restored the per-tool-call
+        context from ``_meta`` for. So the current OTel context at this point is the
+        correct per-request parent — we just need to inject it into the returned
+        headers dict.
+
+        Only injects when ``_should_suppress_http_spans`` is True (the default);
+        when False, the httpx client instrumentation handles header injection itself.
+        """
+        headers = wrapped(*args, **kwargs)
+        if self._should_suppress_http_spans:
+            try:
+                self._propagators.inject(carrier=headers)
+            except Exception:  # pylint: disable=broad-exception-caught
+                _LOG.debug("MCP trace-context header injection failed", exc_info=True)
+        return headers
 
     def wrap_handle_post_request(
         self,
@@ -334,7 +397,7 @@ class ClientWrapper(McpWrapper):
     def wrap_extract_session_id(wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any) -> Any:
         result = wrapped(*args, **kwargs)
         if instance.session_id:
-            transport_info = context.get_value(_TRANSPORT_KEY)
+            transport_info = context.get_value(_CLIENT_TRANSPORT_INFO_KEY)
             if isinstance(transport_info, dict):
                 transport_info[MCP_SESSION_ID] = instance.session_id
         return result
@@ -347,7 +410,7 @@ class ClientWrapper(McpWrapper):
         # of disjointed traces without a common ancestor.
         span = self._tracer.start_span(self._SESSION_SPAN_NAME, kind=SpanKind.INTERNAL)
         ctx = trace.set_span_in_context(span)
-        ctx = context.set_value(_TRANSPORT_KEY, transport_info, ctx)
+        ctx = context.set_value(_CLIENT_TRANSPORT_INFO_KEY, transport_info, ctx)
 
         return span, context.attach(ctx)
 
@@ -450,8 +513,7 @@ class ServerWrapper(McpWrapper):
 
         request_id = getattr(incoming_msg, "id", None)
 
-        carrier = self._extract_trace_context(incoming_msg)
-        parent_ctx = self._propagators.extract(carrier=carrier)
+        parent_ctx = self._extract_trace_context(incoming_msg, args)
 
         with self._tracer.start_as_current_span(
             self._SERVER_SPAN_NAME,
@@ -482,22 +544,39 @@ class ServerWrapper(McpWrapper):
                 self._set_error_attrs(span, exc)
                 raise
 
-    def _extract_trace_context(self, message: Any) -> Dict[str, Any]:  # pylint: disable=no-self-use
+    def _extract_trace_context(self, message: Any, args: Tuple[Any, ...]) -> context.Context:
         """
-        Extract trace context carrier from message metadata.
+        Extract trace context from MCP message metadata, falling back to the incoming
+        request's HTTP headers.
 
         Args:
             message: Incoming MCP message
+            args: Server handler arguments carrying the request
 
         Returns:
-            Dictionary containing trace context or empty dict
+            Extracted context, or an empty context if neither carrier is present
         """
+        # pylint: disable=import-outside-toplevel
+        from mcp.shared.message import ServerMessageMetadata
+        from mcp.shared.session import RequestResponder
+
         try:
             if hasattr(message, "params") and hasattr(message.params, "meta") and message.params.meta:
-                return message.params.meta.model_dump()
+                ctx = self._propagators.extract(carrier=message.params.meta.model_dump())
+                if trace.get_current_span(ctx).get_span_context().is_valid:
+                    return ctx
+
+            responder = args[0] if args else None
+            if isinstance(responder, RequestResponder) and isinstance(
+                responder.message_metadata, ServerMessageMetadata
+            ):
+                request_context = responder.message_metadata.request_context
+                headers = getattr(request_context, "headers", None) if request_context else None
+                if headers:
+                    return self._propagators.extract(carrier=dict(headers.items()))
         except Exception as exc:  # pylint: disable=broad-exception-caught
             _LOG.debug("Failed to extract trace context: %s", exc)
-        return {}
+        return context.Context()
 
     def _extract_server_transport_info(
         self, args: Tuple[Any, ...]
