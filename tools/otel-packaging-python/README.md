@@ -17,6 +17,7 @@ so that we track upstream instead of maintaining our own.
 | `vendor/sitecustomize.py`, `vendor/NOTICE` | The upstream file and its repository's NOTICE, unchanged |
 | `patches/*.patch` | ADOT changes to the upstream file, applied in order |
 | `adot_sitecustomize.py` | Entry point the operator's `PYTHONPATH` loads; runs the bootstrap |
+| `adot_hooks.py` | What patch 0005 calls: the skip record, and the teardown after a failed initialization |
 | `build.sh` | Installs all of this into a payload; called by the root `Dockerfile`. The installed bootstrap starts with a header naming the upstream commit and the patches applied |
 | `tests/` | Tests for `build.sh`, the patched bootstrap, and the entry point |
 
@@ -35,8 +36,12 @@ The operator sets `PYTHONPATH=<payload>/opentelemetry/instrumentation/auto_instr
    the tests check that the bootstrap's top-level code runs (it initializes on a supported Python).
 3. The bootstrap checks the Python version, the OTLP protocol, and the payload's OpenTelemetry distributions
    (`<payload>/cp3<minor>/all-dependencies.txt`), then calls `initialize(swallow_exceptions=False)`, which loads the ADOT
-   distro. On a failed check or an initialization error it removes the payload from `sys.path` and `PYTHONPATH`, clears
-   `PYTHON_AUTO_INSTRUMENTATION_AGENT_PATH_PREFIX`, and logs one line to stderr.
+   distro. On a failed check or an initialization error it removes the payload from `sys.path` and `PYTHONPATH` and
+   clears `PYTHON_AUTO_INSTRUMENTATION_AGENT_PATH_PREFIX`. Through patch 0005 it then calls `<payload>/_adot_hooks.py`
+   (`adot_hooks.py`), which:
+   - after an initialization error, first undoes everything initialization started (see [Teardown](#teardown));
+   - removes the variables the operator set for our SDK, and forgets every module loaded from the payload;
+   - writes the [skip record](#skip-record) and one line to stderr.
 4. When the bootstrap deactivates, `adot_sitecustomize.py` also removes every other payload directory from `sys.path` and
    `PYTHONPATH`: its own, which only the operator adds, and `cp3<minor>`, which the bootstrap inserts.
 
@@ -53,8 +58,60 @@ libraries are not listed, so the check does not change which applications are in
 | `0002` | The payload goes back to its position on `sys.path` instead of the end | The ADOT image has always kept its packages ahead of the application's `site-packages`; moving it behind them changes which versions applications run with |
 | `0003` | `OTEL_{TRACES,METRICS,LOGS}_EXPORTER` are not set | Upstream selects its own vendored exporters, which the ADOT payload does not contain; the ADOT distro sets its own defaults |
 | `0004` | The skip warning names the program (`argv[0]`), not the whole command line | Arguments can carry secrets (`--db-password …`), and the warning goes to stderr, from where it is usually collected into the application's logs |
+| `0005` | Every skip names a reason code and goes through `_adot_hooks.py`; initialization is bracketed by hooks | The skip record and teardown below |
 
 Each patch is a candidate for an upstream option; drop it here once upstream has one.
+
+## Skip record
+
+Every Python process the operator reaches records its decision in `<payload>/.results/<container name>`, one line per
+process, keeping the last 50 lines. The OTel Injector writes the same lines with `layer=injector`; a reader takes the
+last line for a pid as the final decision. Writing is best effort: a record that cannot be written changes nothing.
+
+```
+time=2026-11-24T21:59:44Z layer=sdk pid=1 program=/app/app.py language=python decision=skip reason=python_version_unsupported detail="unsupported Python version: 3.9.25 ..." env_removed=OTEL_PYTHON_DISTRO version=0.24.0
+```
+
+`program` is the program path, never the arguments. A skip also prints one line to stderr:
+`[aws-instrumentation] SDK skipped: reason=<code> detail=<short>`.
+
+| Reason | When |
+|---|---|
+| `python_version_unsupported` | Python is not one of `SUPPORTED_PYTHON_MINORS` |
+| `config_file_invalid` | `otel-config-check` rejects `OTEL_CONFIG_FILE` (only where the validator ships, next to the payload) |
+| `otlp_protocol_unsupported` | An OTLP protocol variable is neither `grpc` nor `http/protobuf` |
+| `payload_incomplete` | `cp3<minor>/all-dependencies.txt` is missing or unreadable |
+| `dependency_conflict` | One of the payload's OpenTelemetry distributions is shadowed by a different version |
+| `init_failed` | Initialization raised; the teardown ran first |
+| `bootstrap_error` | The bootstrap could not run, or failed in a way its checks do not handle |
+
+The container name comes from `k8s.container.name` in `OTEL_RESOURCE_ATTRIBUTES` (the operator sets it), else from the
+kubelet's `/dev/termination-log` mount in `/proc/self/mountinfo`, else `cmdline-<FNV-1a of /proc/1/cmdline>`.
+
+On a skip, the variables the operator set for our SDK are removed, so that the application's own OpenTelemetry does
+not pick them up (an unknown distro, configurator, sampler or propagator breaks it). When the operator lists them in
+`AWS_OPERATOR_DEFAULT_ENV` (and the `OTEL_RESOURCE_ATTRIBUTES` keys it added in `AWS_OPERATOR_RESOURCE_ATTRIBUTE_KEYS`),
+exactly those go. Without the list, only values nothing but the ADOT distro can use: `OTEL_PYTHON_DISTRO=aws_distro`,
+`OTEL_PYTHON_CONFIGURATOR=aws_configurator`, `OTEL_TRACES_SAMPLER=xray` with its CloudWatch agent argument, and
+`OTEL_PROPAGATORS` set to the operator's default list. Everything else may be the customer's and stays.
+
+## Teardown
+
+`initialize()` can raise after it patched libraries, started threads and installed providers, which keeps running
+without telemetry the operator can see. Before deactivating, `adot_hooks.py` returns the process to the state recorded
+right before initialization, each step on its own:
+
+1. `uninstrument()` on every instrumented instrumentor.
+2. Shuts down every exporter first, so that nothing the following shutdowns flush leaves the process; then
+   ServiceEvents, Dynamic Instrumentation, and every provider, processor and reader (found with `gc`, because
+   Application Signals and ServiceEvents keep private ones).
+3. Cancels the timers started during initialization (the X-Ray sampler's pollers) and keeps the forked workers of a
+   pre-fork server from restarting what was shut down: `os.register_at_fork` handlers cannot be removed.
+4. Waits up to 2 seconds for the threads initialization started to exit.
+5. Restores the root logger, `sys.path` (the distro adds the working directory), `sys.meta_path` (ServiceEvents adds an
+   import hook), profiling and trace hooks, exception hooks, and the environment.
+6. Removes the `opentelemetry.*` and ADOT modules first imported during initialization, including the application's
+   own copies, and every other module loaded from the payload, so that the application imports its own versions.
 
 ## Updating upstream
 
@@ -85,6 +142,9 @@ tox -e 3.11-otel-packaging-python
 `ADOT_IMAGE=<image>` also runs the built-image tests: they copy `/autoinstrumentation` out of an operator image and
 start it with the operator's `PYTHONPATH` and `OTEL_*` variables on `python:3.11-slim` (auto-instrumentation starts) and
 `python:3.9-slim` (it is skipped). The PR build runs them against the image it builds.
+
+The teardown tests build the payload the image ships (`pip install --target` of `aws-opentelemetry-distro`, then
+`build.sh`) once per session, so they need PyPI.
 
 Run the tests on a Python the payload supports (`SUPPORTED_PYTHON_MINORS` in `UPSTREAM`). On any other version the
 bootstrap skips auto-instrumentation by design, so the tests fail on purpose rather than pass for the wrong reason.

@@ -10,13 +10,17 @@ it does: the bootstrap and the shim are the files build.sh installs, and the dep
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 
 TOOL_DIRECTORY = Path(__file__).resolve().parent.parent
+REPOSITORY_ROOT = TOOL_DIRECTORY.parent.parent
 BUILD_SCRIPT = TOOL_DIRECTORY / "build.sh"
 AUTO_INSTRUMENTATION = Path("opentelemetry", "instrumentation", "auto_instrumentation")
 
@@ -123,11 +127,13 @@ def operator_pythonpath(payload, *customer_entries):
     return os.pathsep.join([str(payload / AUTO_INSTRUMENTATION), *map(str, customer_entries), str(payload)])
 
 
-def run_python(pythonpath, extra_env=None, script=STATE_SCRIPT, python=sys.executable, args=()):
+def run_python(pythonpath, extra_env=None, script=STATE_SCRIPT, python=sys.executable, args=(), cwd=None):
     """Start a Python process the way the operator would and return (state, stderr)."""
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"}
     env.update(extra_env or {})
-    result = subprocess.run([python, "-c", script, *args], capture_output=True, text=True, env=env, check=False)
+    result = subprocess.run(
+        [python, "-c", script, *args], capture_output=True, text=True, env=env, cwd=cwd, check=False
+    )
     assert result.returncode == 0, result.stderr
     states = [line[len("STATE ") :] for line in result.stdout.splitlines() if line.startswith("STATE ")]
     assert len(states) == 1, result.stdout
@@ -156,3 +162,81 @@ def run_in_container(image, command, env=None, copy_in=(), copy_out=()):
         return result
     finally:
         subprocess.run(["docker", "rm", "--force", container], capture_output=True, check=False)
+
+
+def read_records(payload):
+    """The skip record lines, per container name: {name: [{field: value}]}."""
+    results = payload / ".results"
+    if not results.is_dir():
+        return {}
+    return {path.name: [parse_record(line) for line in path.read_text().splitlines()] for path in results.iterdir()}
+
+
+def parse_record(line):
+    fields = {}
+    for match in re.finditer(r'([a-z_]+)=("(?:[^"\\]|\\.)*"|\S*)', line):
+        value = match.group(2)
+        if value.startswith('"'):
+            value = re.sub(r"\\(.)", r"\1", value[1:-1])
+        fields[match.group(1)] = value
+    return fields
+
+
+@pytest.fixture(name="real_payload", scope="session")
+def fixture_real_payload(tmp_path_factory):
+    """The payload the image ships, built the way the Dockerfile builds it: the ADOT distro from this repository and
+    its dependencies, installed with pip --target, then build.sh. Built once per session; it needs PyPI."""
+    if sys.version_info[0] != 3 or str(sys.version_info[1]) not in supported_minors():
+        pytest.fail("run these tests on a Python the payload supports")
+    work = tmp_path_factory.mktemp("real-payload")
+    distro = work / "aws-opentelemetry-distro"
+    shutil.copytree(REPOSITORY_ROOT / "aws-opentelemetry-distro", distro, ignore=shutil.ignore_patterns("tests"))
+    pyproject = distro / "pyproject.toml"
+    lines = pyproject.read_text().splitlines(keepends=True)
+    pyproject.write_text("".join(line for line in lines if "opentelemetry-exporter-otlp-proto-grpc" not in line))
+    root = work / "otel-auto-instrumentation-python"
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--quiet", "--target", str(root), str(distro)],
+        check=True, capture_output=True, text=True,
+    )  # fmt: skip
+    result = subprocess.run(["bash", str(BUILD_SCRIPT), str(root)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    return root
+
+
+_RECEIVER_ANSWERS = {
+    "/GetSamplingRules": b'{"SamplingRuleRecords": []}',
+    "/SamplingTargets": b'{"SamplingTargetDocuments": [], "UnprocessedStatistics": [], "LastRuleModification": 0}',
+}
+
+
+class _Receiver(BaseHTTPRequestHandler):
+    def log_message(self, *args):  # pylint: disable=arguments-differ
+        pass
+
+    def _answer(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        self.server.requests.append(self.path)
+        self.send_response(200)
+        self.end_headers()
+        # Empty but valid answers for the X-Ray sampler's polls.
+        self.wfile.write(_RECEIVER_ANSWERS.get(self.path, b"{}"))
+
+    do_GET = do_POST = _answer
+
+
+@pytest.fixture(name="receiver")
+def fixture_receiver():
+    """A local HTTP endpoint for the agent's OTLP and sampling URLs; records the path of every request.
+
+    A real listener rather than a mock: the exporters run in the process under test, which nothing in this process can
+    intercept. Bound to 127.0.0.1 on a free port."""
+    server = HTTPServer(("127.0.0.1", 0), _Receiver)
+    server.requests = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
