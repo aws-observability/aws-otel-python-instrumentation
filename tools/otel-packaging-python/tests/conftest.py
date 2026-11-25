@@ -51,17 +51,24 @@ print("STATE " + json.dumps({
 """
 
 PAYLOAD_DISTRIBUTIONS = {
-    "opentelemetry_api-1.45.2": ("opentelemetry-api", "1.45.2"),
-    "opentelemetry_sdk-1.45.2": ("opentelemetry-sdk", "1.45.2"),
-    "aws_opentelemetry_distro-0.23.0": ("aws-opentelemetry-distro", "0.23.0"),
-    "urllib3-2.8.0": ("urllib3", "2.8.0"),
+    "opentelemetry_api-1.45.2": ("opentelemetry-api", "1.45.2", None),
+    "opentelemetry_sdk-1.45.2": ("opentelemetry-sdk", "1.45.2", None),
+    "aws_opentelemetry_distro-0.23.0": ("aws-opentelemetry-distro", "0.23.0", None),
+    # A general library, which build.sh gives a private copy and moves to deps/.
+    "urllib3-2.8.0": ("urllib3", "2.8.0", {"urllib3/__init__.py": "SOURCE = 'payload'\n"}),
 }
 
 
-def write_distribution(directory, dist_info_stem, name, version):
+def write_distribution(directory, dist_info_stem, name, version, files=None):
+    """Write an installed distribution's metadata; ``files`` maps paths it installs to their contents."""
     dist_info = Path(directory, dist_info_stem + ".dist-info")
     dist_info.mkdir(parents=True, exist_ok=True)
     (dist_info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n\n")
+    for relative, content in (files or {}).items():
+        Path(directory, relative).parent.mkdir(parents=True, exist_ok=True)
+        Path(directory, relative).write_text(content, encoding="utf-8")
+    recorded = [*(files or {}), f"{dist_info.name}/METADATA", f"{dist_info.name}/RECORD"]
+    (dist_info / "RECORD").write_text("".join(f"{path},,\n" for path in recorded))
 
 
 def build_payload(root, tool_directory=TOOL_DIRECTORY):
@@ -76,8 +83,8 @@ def build_payload(root, tool_directory=TOOL_DIRECTORY):
     (auto_instrumentation / "sitecustomize.py").write_text(
         "raise AssertionError('upstream sitecustomize must be replaced')\n"
     )
-    for stem, (name, version) in PAYLOAD_DISTRIBUTIONS.items():
-        write_distribution(root, stem, name, version)
+    for stem, (name, version, files) in PAYLOAD_DISTRIBUTIONS.items():
+        write_distribution(root, stem, name, version, files)
     return subprocess.run(
         ["bash", str(tool_directory / "build.sh"), str(root)], capture_output=True, text=True, check=False
     )
@@ -120,6 +127,45 @@ def fixture_image_payload(tmp_path_factory):
     finally:
         subprocess.run(["docker", "rm", "--force", container], capture_output=True, check=False)
     return root
+
+
+CONTAINER = "OTEL_RESOURCE_ATTRIBUTES"
+
+# What the operator sets for Python with Application Signals (pkg/instrumentation/defaultinstrumentation.go in the
+# CloudWatch agent operator), pointed at the test receiver.
+OPERATOR_ENV = {
+    "OTEL_AWS_APPLICATION_SIGNALS_ENABLED": "true",
+    "OTEL_AWS_APPLICATION_SIGNALS_EXPORTER_ENDPOINT": "http://127.0.0.1:{port}/v1/metrics",
+    "OTEL_TRACES_SAMPLER": "xray",
+    "OTEL_TRACES_SAMPLER_ARG": "endpoint=http://127.0.0.1:{port}",
+    "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:{port}/v1/traces",
+    "OTEL_METRICS_EXPORTER": "none",
+    "OTEL_LOGS_EXPORTER": "none",
+    "OTEL_PYTHON_DISTRO": "aws_distro",
+    "OTEL_PYTHON_CONFIGURATOR": "aws_configurator",
+    "OTEL_PROPAGATORS": "tracecontext,baggage,xray",
+}
+
+
+def operator_environment(receiver):
+    """The operator's variables (OPERATOR_ENV), pointed at the receiver fixture, for a container named app."""
+    port = receiver.server_address[1]
+    environment = {name: value.format(port=port) for name, value in OPERATOR_ENV.items()}
+    environment["AWS_OPERATOR_DEFAULT_ENV"] = ",".join(OPERATOR_ENV)
+    environment["AWS_OPERATOR_RESOURCE_ATTRIBUTE_KEYS"] = "k8s.pod.name"
+    environment[CONTAINER] = "k8s.container.name=app,k8s.pod.name=pod-1"
+    environment["OTEL_SERVICE_NAME"] = "checkout"
+    environment["TEST_PORT"] = str(port)
+    return environment
+
+
+def python_without_packages(tmp_path):
+    """A Python with no packages of its own, like an application image: the test environment has packaging (pytest
+    depends on it), which would otherwise stand in for the application's copy or hide the payload's."""
+    venv = tmp_path / "bare-venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True)
+    return str(venv / "bin" / "python")
 
 
 def operator_pythonpath(payload, *customer_entries):

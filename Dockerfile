@@ -22,7 +22,8 @@ RUN mkdir workspace && pip install --target workspace ./aws-opentelemetry-distro
 
 # Install the auto-instrumentation bootstrap: OpenTelemetry Packaging's sitecustomize.py with ADOT's patches, which
 # skips auto-instrumentation instead of breaking the application when it cannot start safely (for example on an
-# unsupported Python). See tools/otel-packaging-python/README.md.
+# unsupported Python), and give the SDK private copies of its general libraries; that rebuilds protobuf's compiled
+# backend with this image's C compiler. See tools/otel-packaging-python/README.md.
 ADD tools/otel-packaging-python/ ./otel-packaging-python/
 RUN ./otel-packaging-python/build.sh workspace
 

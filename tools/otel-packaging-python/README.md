@@ -18,8 +18,53 @@ so that we track upstream instead of maintaining our own.
 | `patches/*.patch` | ADOT changes to the upstream file, applied in order |
 | `adot_sitecustomize.py` | Entry point the operator's `PYTHONPATH` loads; runs the bootstrap |
 | `adot_hooks.py` | What patch 0005 calls: the skip record, and the teardown after a failed initialization |
-| `build.sh` | Installs all of this into a payload; called by the root `Dockerfile`. The installed bootstrap starts with a header naming the upstream commit and the patches applied |
+| `build.sh` | Installs all of this into a payload and runs `private_copies.py`; called by the root `Dockerfile`. The installed bootstrap starts with a header naming the upstream commit and the patches applied |
+| `private_copies.py` | Gives the SDK private copies of its general libraries and moves the originals to `deps/` ([Layout](#layout)) |
 | `tests/` | Tests for `build.sh`, the patched bootstrap, and the entry point |
+
+## Layout
+
+Python loads one module per name in a process, so a library the payload ships and the application also ships could
+only be loaded once: either the application ran on our version (every payload package came first, which broke
+applications that pin urllib3 1.26), or our SDK ran on the application's (which gave our TLS connections the
+application's certifi bundle, and turned the SDK off on an old typing_extensions). `build.sh` separates the payload
+`pip install --target` produces, by each distribution's `RECORD`, so that each side runs on its own versions:
+
+- The **OpenTelemetry group** (`opentelemetry-*` and `aws-opentelemetry-distro`) stays at the payload root, which the
+  operator puts on `PYTHONPATH` ahead of the application's site-packages. The SDK needs the API version it was built
+  with, and the API promises backward compatibility, so the application's own OpenTelemetry code runs on ours.
+- **General libraries** (urllib3, requests, certifi, protobuf, wrapt, typing_extensions, ...) get a private copy in
+  `<payload>/_adot_private/` (`private_copies.py`). Every Python file at the payload root, the bootstrap, and the copies
+  themselves import `_adot_private.<name>` instead of `<name>`, so our SDK always runs on the versions it was built and
+  tested with. Where an instrumentation imports the library it instruments (the requests instrumentation's
+  `import requests`), the import stays public: it must patch the application's copy. The copies have no `.dist-info`,
+  so `importlib.metadata` and the instrumentations' version checks see only the application's distributions.
+- The **original distributions** move, unmodified, to `<payload>/deps/`, which the bootstrap puts at the end of
+  `sys.path`, behind the application's site-packages (patch 0006). An application that ships a library keeps its own
+  version; one that imports a library it never installed gets ours, as it always has. Their `.dist-info` carry the
+  private copies' versions too.
+- **psutil** is only in `deps/`: our SDK uses the application's copy when it has one. Only the system metrics
+  instrumentation uses it, which checks the version it supports and otherwise turns itself off, and its compiled module
+  has no pure-Python version to copy.
+
+A top-level entry both an OpenTelemetry and a general distribution install fails the build.
+
+The import rewrite sees only import statements. `private_copies.py` also carries hand fixes for code that names these
+libraries in strings (certifi finding `cacert.pem`, requests aliasing `requests.packages`, protobuf choosing its
+backend, the distro's check for Dynamic Instrumentation's `bytecode`), and checks the result: a hand fix that no longer
+applies exactly, an import or string module reference left naming a general library, or a compiled module it cannot
+handle fails the build, so that a dependency update cannot change behavior silently.
+
+Compiled modules name their package in C, so they cannot simply be copied under another name. Those with a pure-Python
+version next to them (wrapt, charset_normalizer, PyYAML) are dropped from the private copies; pure Python is what these
+libraries already run on every Python the payload's binaries were not built for. protobuf's upb backend, which every
+OTLP export uses, is rebuilt from protobuf's source distribution under the private name, with the stable ABI so that
+one module serves every supported Python. `build.sh` therefore needs a C compiler and PyPI (or `ADOT_PROTOBUF_SDIST`
+naming the source distribution) when the payload contains protobuf.
+
+`deps/` is placed at the end of `sys.path` once, at startup. A directory the application adds after that
+(`site.addsitedir`, `sys.path.append`) comes after it, so for that directory our copies in `deps/` still come first, as
+every payload package did before.
 
 ## How it runs
 
@@ -35,7 +80,8 @@ The operator sets `PYTHONPATH=<payload>/opentelemetry/instrumentation/auto_instr
    on running as `__main__`: an `if __name__ == "__main__":` block would not run. The upstream file has none today, and
    the tests check that the bootstrap's top-level code runs (it initializes on a supported Python).
 3. The bootstrap checks the Python version, the OTLP protocol, and the payload's OpenTelemetry distributions
-   (`<payload>/cp3<minor>/all-dependencies.txt`), then calls `initialize(swallow_exceptions=False)`, which loads the ADOT
+   (`<payload>/cp3<minor>/all-dependencies.txt`), puts `<payload>/deps` at the end of `sys.path` (patch 0006), pins the
+   `opentelemetry` namespace, then calls `initialize(swallow_exceptions=False)`, which loads the ADOT
    distro. On a failed check or an initialization error it removes the payload from `sys.path` and `PYTHONPATH` and
    clears `PYTHON_AUTO_INSTRUMENTATION_AGENT_PATH_PREFIX`. Through patch 0005 it then calls `<payload>/_adot_hooks.py`
    (`adot_hooks.py`), which:
@@ -47,26 +93,32 @@ The operator sets `PYTHONPATH=<payload>/opentelemetry/instrumentation/auto_instr
 
 `all-dependencies.txt` lists only the payload's OpenTelemetry distributions. The SDK pins the exact API version it was
 built with, so these must be the payload's copies; a different version earlier on `sys.path` (for example from the
-customer's `PYTHONPATH`) deactivates auto-instrumentation instead of letting it start half-broken. General-purpose
-libraries are not listed, so the check does not change which applications are instrumented.
+customer's `PYTHONPATH`) deactivates auto-instrumentation instead of letting it start half-broken. General libraries
+are not listed: the SDK uses its private copies, so the application's versions do not change which applications are
+instrumented.
 
 ## Patches
 
 | Patch | Change | Why |
 |---|---|---|
 | `0001` | The double-instrumentation check never deactivates; it reports at debug level (`OTEL_INJECTOR_LOG_LEVEL=debug`) | Applications commonly depend on OpenTelemetry packages without instrumenting themselves; Apache Airflow depends on `opentelemetry-exporter-otlp` |
-| `0002` | The payload goes back to its position on `sys.path` instead of the end | The ADOT image has always kept its packages ahead of the application's `site-packages`; moving it behind them changes which versions applications run with |
+| `0002` | The payload goes back to its position on `sys.path` instead of the end | The OpenTelemetry group must stay ahead of the application's `site-packages`: an application that brings `opentelemetry-api` (fastapi, anthropic, google-cloud libraries do) would otherwise give our SDK an API version it does not support. General libraries are private copies, with the originals behind them through patch 0006 |
 | `0003` | `OTEL_{TRACES,METRICS,LOGS}_EXPORTER` are not set | Upstream selects its own vendored exporters, which the ADOT payload does not contain; the ADOT distro sets its own defaults |
 | `0004` | The skip warning names the program (`argv[0]`), not the whole command line | Arguments can carry secrets (`--db-password …`), and the warning goes to stderr, from where it is usually collected into the application's logs |
 | `0005` | Every skip names a reason code and goes through `_adot_hooks.py`; initialization is bracketed by hooks | The skip record and teardown below |
+| `0006` | `<site>/deps`, the original general libraries, goes at the end of `sys.path`; the `opentelemetry` namespace's `__path__` is pinned before initialization | [Layout](#layout). A namespace package's path is recomputed when `sys.path` changes, so an application that moves its own site-packages forward after startup would get the OpenTelemetry modules not imported yet from its own copies |
 
 Each patch is a candidate for an upstream option; drop it here once upstream has one.
 
 ## Skip record
 
 Every Python process the operator reaches records its decision in `<payload>/.results/<container name>`, one line per
-process, keeping the last 50 lines. The OTel Injector writes the same lines with `layer=injector`; a reader takes the
-last line for a pid as the final decision. Writing is best effort: a record that cannot be written changes nothing.
+process, appended in a single `O_APPEND` write so that processes starting together lose no line. Once the file passes
+about 100 lines it is trimmed, under a lock, to the newest line per program and layer (at most 50), so that a frequent
+short-lived process such as an exec probe cannot push the main process's decision out. The OTel Injector writes the
+same lines with `layer=injector` and follows the same rules; a reader takes the last line for a pid as the final
+decision. `.results` is created writable by every user (mode 1777), because every injected container shares the
+emptyDir and can run as a different user. Writing is best effort: a record that cannot be written changes nothing.
 
 ```
 time=2026-11-24T21:59:44Z layer=sdk pid=1 program=/app/app.py language=python decision=skip reason=python_version_unsupported detail="unsupported Python version: 3.9.25 ..." env_removed=OTEL_PYTHON_DISTRO version=0.24.0

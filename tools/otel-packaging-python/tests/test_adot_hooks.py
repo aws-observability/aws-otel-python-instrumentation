@@ -18,28 +18,20 @@ from pathlib import Path
 
 import packaging
 import pytest
-from conftest import AUTO_INSTRUMENTATION, operator_pythonpath, read_records, run_in_container, run_python
-
-CONTAINER = "OTEL_RESOURCE_ATTRIBUTES"
+from conftest import (
+    AUTO_INSTRUMENTATION,
+    CONTAINER,
+    OPERATOR_ENV,
+    operator_environment,
+    operator_pythonpath,
+    python_without_packages,
+    read_records,
+    run_in_container,
+    run_python,
+)
 
 # Interpreters older than the payload supports, which the operator injects into just the same.
 OLD_INTERPRETERS = ["2.7", "3.5", "3.6", "3.7", "3.8", "3.9"]
-
-# What the operator sets for Python with Application Signals (pkg/instrumentation/defaultinstrumentation.go in the
-# CloudWatch agent operator), pointed at the test receiver.
-OPERATOR_ENV = {
-    "OTEL_AWS_APPLICATION_SIGNALS_ENABLED": "true",
-    "OTEL_AWS_APPLICATION_SIGNALS_EXPORTER_ENDPOINT": "http://127.0.0.1:{port}/v1/metrics",
-    "OTEL_TRACES_SAMPLER": "xray",
-    "OTEL_TRACES_SAMPLER_ARG": "endpoint=http://127.0.0.1:{port}",
-    "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
-    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:{port}/v1/traces",
-    "OTEL_METRICS_EXPORTER": "none",
-    "OTEL_LOGS_EXPORTER": "none",
-    "OTEL_PYTHON_DISTRO": "aws_distro",
-    "OTEL_PYTHON_CONFIGURATOR": "aws_configurator",
-    "OTEL_PROPAGATORS": "tracecontext,baggage,xray",
-}
 
 # An instrumentor that fails after the payload's own instrumentors have patched their libraries: initialization has
 # already started everything when it raises.
@@ -404,17 +396,6 @@ def test_inject_keeps_the_operator_variables(payload):
 # Teardown after a failed initialization, on the payload the image ships
 
 
-def _operator_environment(receiver):
-    port = receiver.server_address[1]
-    environment = {name: value.format(port=port) for name, value in OPERATOR_ENV.items()}
-    environment["AWS_OPERATOR_DEFAULT_ENV"] = ",".join(OPERATOR_ENV)
-    environment["AWS_OPERATOR_RESOURCE_ATTRIBUTE_KEYS"] = "k8s.pod.name"
-    environment[CONTAINER] = "k8s.container.name=app,k8s.pod.name=pod-1"
-    environment["OTEL_SERVICE_NAME"] = "checkout"
-    environment["TEST_PORT"] = str(port)
-    return environment
-
-
 def _failing_instrumentor_site(tmp_path):
     # An instrumentation package the application installed itself: opentelemetry.* modules that are not the
     # payload's, which the teardown must remove too.
@@ -440,7 +421,7 @@ def _run_application(payload, receiver, tmp_path, fail, script=APPLICATION_STATE
     pythonpath = operator_pythonpath(payload)
     if fail:
         pythonpath += os.pathsep + str(_failing_instrumentor_site(tmp_path))
-    environment = _operator_environment(receiver)
+    environment = operator_environment(receiver)
     environment["TEST_PAYLOAD"] = str(payload)
     if fail:
         environment["TEST_WAIT_FOR_THREADS"] = "1"
@@ -550,14 +531,6 @@ def _conflicting_opentelemetry_api(tmp_path):
     return vendor
 
 
-def _python_without_packages(tmp_path):
-    """A Python with no packages of its own. The test environment has packaging (pytest depends on it), which would
-    hide the payload's: the bootstrap's check would import the environment's copy once deps/ comes last."""
-    venv = tmp_path / "bare-venv"
-    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True)
-    return str(venv / "bin" / "python")
-
-
 def test_skip_forgets_the_modules_the_bootstrap_loaded_from_the_payload(real_payload, receiver, tmp_path):
     # The dependency-conflict check imports the payload's packaging library, as the application has none; after a skip
     # the application must not get it.
@@ -566,11 +539,11 @@ def test_skip_forgets_the_modules_the_bootstrap_loaded_from_the_payload(real_pay
         "print('STATE ' + json.dumps(sorted(name for name, module in list(sys.modules.items()) "
         "if name != 'sitecustomize' and (getattr(module, '__file__', None) or '').startswith(payload))))"
     )
-    environment = _operator_environment(receiver)
+    environment = operator_environment(receiver)
     environment["TEST_PAYLOAD"] = str(real_payload)
     shutil.rmtree(real_payload / ".results", ignore_errors=True)
     pythonpath = operator_pythonpath(real_payload, _conflicting_opentelemetry_api(tmp_path))
-    modules, stderr = run_python(pythonpath, environment, script=script, python=_python_without_packages(tmp_path))
+    modules, stderr = run_python(pythonpath, environment, script=script, python=python_without_packages(tmp_path))
     assert modules == []
     assert "reason=dependency_conflict" in stderr
     assert _only_record(real_payload)["reason"] == "dependency_conflict"
@@ -589,7 +562,7 @@ def test_skip_leaves_the_application_its_own_packaging(real_payload, receiver, t
     pythonpath = operator_pythonpath(real_payload, _conflicting_opentelemetry_api(tmp_path))
     pythonpath += os.pathsep + str(application_site)
     application_copy, stderr = run_python(
-        pythonpath, _operator_environment(receiver), script=script, python=_python_without_packages(tmp_path)
+        pythonpath, operator_environment(receiver), script=script, python=python_without_packages(tmp_path)
     )
     assert application_copy is True
     assert "reason=dependency_conflict" in stderr
