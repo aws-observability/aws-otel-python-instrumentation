@@ -63,7 +63,6 @@ ADD THIRD-PARTY-LICENSES ./THIRD-PARTY-LICENSES
 COPY --from=builder /usr/src/cp-utility/bin/cp-utility /bin/cp
 COPY --from=build /operator-build/workspace /autoinstrumentation
 
-# Pre-own the mount path so an empty Docker/ECS volume mounted there inherits non-root ownership.
 COPY --from=builder --chown=65534:65534 /otel-auto-instrumentation-python /otel-auto-instrumentation-python
 USER 65534:65534
 VOLUME ["/otel-auto-instrumentation-python"]
