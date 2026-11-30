@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Demote the outer of two nested GenAI inference CLIENT spans to INTERNAL (a post step).
 
-The upstream LangChain ``chat`` CLIENT span wraps the botocore CLIENT span of the same model call. The CloudWatch
-console sums token usage over CLIENT spans, so the tokens count twice (and span metrics get two CLIENT series).
+Two instrumentations can each make a CLIENT span for the same model call, one inside the other: the upstream
+LangChain ``chat`` span over botocore's, or botocore's and genai-bedrock's (both wrap ``BaseClient._make_api_call``,
+so the one loaded last is outer and is the one demoted). The CloudWatch console sums token usage over CLIENT spans,
+so the tokens count twice (and span metrics get two CLIENT series).
 
 Unlike ADOT's ``GenAINestedClientSpanProcessor``, which demotes only for a child with the same operation and tracks
 every CLIENT span, any inference child demotes (LangChain says ``chat`` where botocore says ``text_completion`` for
 some models), and only CLIENT spans with an inference operation at start are tracked (util-genai and botocore set
-it there). The demotion runs in the SDK's private ``_on_ending`` hook, which ``Span.end`` calls on every processor,
+it there). A child marks its parent when it starts, so a streaming child that ends after its parent still counts.
+The demotion runs in the SDK's private ``_on_ending`` hook, which ``Span.end`` calls on every processor,
 on the live span, before any processor's ``on_end``. So exporters and the span-metrics connector all see INTERNAL,
 whatever the order the processors were added in.
 
@@ -64,25 +67,23 @@ class NestedGenAIClientSpanProcessor(SpanProcessor):
             with self._lock:
                 self._open.pop(key, None)
 
+        parent = span.parent
         with self._lock:
             self._open[key] = [weakref.ref(span, forget), False]
+            if parent is not None and not parent.is_remote:
+                # The parent is open while its child starts. Only a tracked parent is marked, so a child never
+                # creates an entry for a span that is not an inference CLIENT span.
+                parent_entry = self._open.get((parent.trace_id, parent.span_id))
+                if parent_entry is not None:
+                    parent_entry[1] = True
 
     def _on_ending(self, span: Span) -> None:
-        if not self._open:  # nothing tracked, so neither this span nor its parent is: skip the lock
+        if not self._open:  # nothing tracked, so this span is not: skip the lock
             return
         context = span.get_span_context()
         with self._lock:
             entry = self._open.pop((context.trace_id, context.span_id), None)
-        if not _is_inference_client(span):
-            return
-        parent = span.parent
-        if parent is not None and not parent.is_remote:
-            with self._lock:
-                # Only an open parent is marked, so a child never recreates an entry for an ended span.
-                parent_entry = self._open.get((parent.trace_id, parent.span_id))
-                if parent_entry is not None:
-                    parent_entry[1] = True
-        if entry is not None and entry[1]:
+        if entry is not None and entry[1] and _is_inference_client(span):
             span._kind = SpanKind.INTERNAL  # pylint: disable=protected-access
 
     def shutdown(self) -> None:

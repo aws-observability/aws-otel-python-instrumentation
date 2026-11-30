@@ -38,6 +38,8 @@ _PRE_STEPS = [("content capture", _lazy("content_capture", "content_capture_step
 # no application span has started.
 _POST_STEPS = [
     ("langchain", _lazy("langchain", "langchain_step")),
+    ("llama_index", _lazy("llama_index", "llama_index_step")),
+    ("strands", _lazy("_pipeline", "strands_step")),
     ("session.id", _lazy("session", "session_step")),
     ("nested chat demotion", _lazy("nested_client", "nested_client_step")),
     ("agent identity", _lazy("resource", "agent_identity_step")),
