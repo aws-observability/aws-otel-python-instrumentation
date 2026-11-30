@@ -8,7 +8,10 @@ a LangGraph ReAct agent (create_react_agent with a prompt, a checkpointer and a 
 and prints the spans as JSON on stdout. It configures no logging, so the plugin's lines reach stderr through its
 fallback handler.
 """
+import importlib.abc
+import importlib.metadata
 import json
+import sys
 import warnings
 
 from opentelemetry import trace
@@ -20,16 +23,48 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 PLUGIN_DIST = "cloudwatch-plugin-otel"
 AGENT_NAME = "weather_agent"
+# What the plugin looks for to tell that each framework is installed: (top-level modules, distributions).
+FRAMEWORKS = {"langchain": (("langchain_core",), ()), "strands": ((), ("strands-agents",))}
+
+
+class _HideModules(importlib.abc.MetaPathFinder):
+    def __init__(self, names):
+        self.names = names
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in self.names:
+            raise ModuleNotFoundError(f"No module named {fullname!r} (hidden by the test)", name=fullname)
+        return None
+
+
+def hide_frameworks(*names):
+    """Makes the frameworks ``names`` (keys of FRAMEWORKS) look not installed to the plugin, so a child runs as an
+    app with only the frameworks it is about, whatever else the test env installs. (LlamaIndex needs no hiding:
+    unless its instrumentor is loaded, the plugin ignores it while the upstream instrumentation is installed.)"""
+    modules = {module for name in names for module in FRAMEWORKS[name][0]}
+    dists = {dist for name in names for dist in FRAMEWORKS[name][1]}
+    if modules:
+        sys.meta_path.insert(0, _HideModules(modules))
+    real_version = importlib.metadata.version
+
+    def version(name):
+        if name in dists:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return real_version(name)
+
+    importlib.metadata.version = version
 
 
 def _restrict_entry_points(instrumentors=("langchain",)):
+    """The loader sees only this package's hooks and the ``instrumentors`` entry points, loaded in that order."""
+    instrumentors = list(instrumentors)
     real_entry_points = _load.entry_points
 
     def restricted(**params):
         group = params.get("group")
         eps = real_entry_points(**params)
         if group == "opentelemetry_instrumentor":
-            return [ep for ep in eps if ep.name in instrumentors]
+            return sorted((ep for ep in eps if ep.name in instrumentors), key=lambda ep: instrumentors.index(ep.name))
         if group in ("opentelemetry_pre_instrument", "opentelemetry_post_instrument"):
             return [ep for ep in eps if ep.dist is not None and ep.dist.name == PLUGIN_DIST]
         return []
@@ -93,6 +128,7 @@ def main():
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     trace.set_tracer_provider(provider)
 
+    hide_frameworks("strands")
     _restrict_entry_points()
     _load._load_instrumentors(DefaultDistro())
     _run_agent()

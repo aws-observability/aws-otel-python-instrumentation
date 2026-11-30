@@ -240,6 +240,8 @@ def test_step_lists():
     assert [name for name, _ in _auto_instrumentation._PRE_STEPS] == ["content capture"]
     assert [name for name, _ in _auto_instrumentation._POST_STEPS] == [
         "langchain",
+        "llama_index",
+        "strands",
         "session.id",
         "nested chat demotion",
         "agent identity",
@@ -364,6 +366,38 @@ def test_summary_when_activation_fails(fake_discovery, stand_in_util_genai, capl
     FakeLangChainInstrumentor.fail = True
     _run_hooks()
     assert _summary(caplog)[0].endswith("langchain=failed")  # nothing instrumenting: no evaluable steps
+
+
+def test_summary_names_every_integration_in_use(
+    fake_discovery, stand_in_util_genai, llama_index_active, installed, caplog
+):
+    installed.update(
+        {
+            "strands-agents": "1.68.0",
+            "llama-index-core": "0.14.26",
+            "opentelemetry-instrumentation-genai-llama-index": "1.3b0",
+            "opentelemetry-instrumentation-genai-bedrock": "1.3b0",
+        }
+    )
+    _run_hooks()
+    assert summary_parts(_summary(caplog)[0]) == {
+        "content capture": "NO_CONTENT (unset)",
+        "langchain": lc.ACTIVATED,
+        "llama_index": "instrumented",
+        "strands": "installed",
+        **EVALUABLE,
+    }
+
+
+def test_summary_for_strands_alone(stand_in_util_genai, span_exporter, installed, monkeypatch, caplog):
+    monkeypatch.setattr(lc, "_langchain_core_present", lambda: False)
+    installed["strands-agents"] = "1.68.0"
+    _run_hooks()
+    assert summary_parts(_summary(caplog)[0]) == {
+        "content capture": "NO_CONTENT (unset)",
+        "strands": "installed",
+        **EVALUABLE,
+    }
 
 
 def test_summary_has_only_the_steps_that_applied(fake_discovery, stand_in_util_genai, monkeypatch, caplog):
