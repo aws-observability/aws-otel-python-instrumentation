@@ -19,6 +19,10 @@ class CrewAIInstrumentor(BaseInstrumentor):
     Instrumentation currently follows OpenTelemetry semantic conventions v1.39 for gen_ai attributes.
     See: https://opentelemetry.io/docs/specs/semconv/registry/attributes/gen-ai/
     Note: Semantic conventions may change in future versions.
+
+    Errors: failed crew, agent, LLM and tool spans set error.type to the class name of the exception that caused
+    the failure (for example TimeoutError or RateLimitError), or _OTHER when it is unknown. The error message is
+    recorded only as the span status description.
     """
 
     def __init__(self, **kwargs: Any) -> None:
@@ -26,7 +30,7 @@ class CrewAIInstrumentor(BaseInstrumentor):
         self._handler: OpenTelemetryEventHandler | None = None
 
     def instrumentation_dependencies(self) -> Collection[str]:  # pylint: disable=no-self-use
-        return ("crewai >= 1.10.0",)
+        return ("crewai >= 1.10.0, < 2",)
 
     def _instrument(self, **kwargs: Any) -> None:  # pylint: disable=no-self-use
         tracer_provider = kwargs.get("tracer_provider") or trace.get_tracer_provider()

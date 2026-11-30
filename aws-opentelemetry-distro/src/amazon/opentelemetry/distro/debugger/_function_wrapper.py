@@ -49,6 +49,7 @@ from amazon.opentelemetry.distro.debugger._snapshot_models import (
 from amazon.opentelemetry.distro.debugger._snapshot_serializer import SnapshotSerializer
 from amazon.opentelemetry.distro.debugger._stack_utils import capture_stack_frames, is_internal_frame
 from opentelemetry import trace as otel_trace
+from opentelemetry.sdk.environment_variables import OTEL_RESOURCE_ATTRIBUTES, OTEL_SERVICE_NAME
 from opentelemetry.semconv._incubating.attributes.deployment_attributes import DEPLOYMENT_ENVIRONMENT_NAME
 from opentelemetry.semconv.resource import ResourceAttributes
 
@@ -874,10 +875,10 @@ class FunctionWrapper:
         duration_ms = duration_ns // 1_000_000 if duration_ns else None
 
         # Service and environment from OTel resource attributes
-        service_name = os.environ.get("OTEL_SERVICE_NAME")
+        service_name = os.environ.get(OTEL_SERVICE_NAME)
         if not service_name:
             # Try OTEL_RESOURCE_ATTRIBUTES
-            for pair in os.environ.get("OTEL_RESOURCE_ATTRIBUTES", "").split(","):
+            for pair in os.environ.get(OTEL_RESOURCE_ATTRIBUTES, "").split(","):
                 if "=" in pair:
                     key, value = pair.split("=", 1)
                     if key.strip() == ResourceAttributes.SERVICE_NAME:
@@ -885,7 +886,7 @@ class FunctionWrapper:
                         break
 
         environment = None
-        for pair in os.environ.get("OTEL_RESOURCE_ATTRIBUTES", "").split(","):
+        for pair in os.environ.get(OTEL_RESOURCE_ATTRIBUTES, "").split(","):
             if "=" in pair:
                 key, value = pair.split("=", 1)
                 key = key.strip()

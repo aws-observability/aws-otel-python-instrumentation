@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import json
 import os
 import signal
 import socket
@@ -11,6 +10,7 @@ import sys
 import time
 import unittest
 import unittest.mock
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from threading import Thread
 from unittest import TestCase
@@ -18,13 +18,17 @@ from unittest import TestCase
 from collector import OTLPServer, Telemetry
 
 from amazon.opentelemetry.distro.instrumentation.mcp import McpInstrumentor
-from amazon.opentelemetry.distro.instrumentation.mcp._wrappers import OTEL_MCP_SUPPRESS_HTTP_INSTRUMENTATION
+from amazon.opentelemetry.distro.instrumentation.mcp._wrappers import (
+    AWS_INSTRUMENTATION_MCP_SUPPRESS_HTTP_INSTRUMENTATION,
+    OTEL_MCP_SUPPRESS_HTTP_INSTRUMENTATION,
+)
 from opentelemetry.baggage.propagation import W3CBaggagePropagator
 
 try:
     from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 except ImportError:
     HTTPXClientInstrumentor = None
+from opentelemetry import trace
 from opentelemetry.propagators.aws import AwsXRayPropagator
 from opentelemetry.propagators.composite import CompositePropagator
 from opentelemetry.proto.trace.v1.trace_pb2 import Span as ProtoSpan
@@ -39,8 +43,10 @@ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GEN_AI_TOOL_NAME,
     GenAiOperationNameValues,
 )
+from opentelemetry.semconv._incubating.attributes.jsonrpc_attributes import JSONRPC_REQUEST_ID
 from opentelemetry.semconv._incubating.attributes.mcp_attributes import (
     MCP_METHOD_NAME,
+    MCP_PROTOCOL_VERSION,
     MCP_RESOURCE_URI,
     MCP_SESSION_ID,
     McpMethodNameValues,
@@ -49,6 +55,7 @@ from opentelemetry.semconv._incubating.attributes.rpc_attributes import RPC_RESP
 from opentelemetry.semconv.attributes.client_attributes import CLIENT_ADDRESS, CLIENT_PORT
 from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 from opentelemetry.semconv.attributes.network_attributes import NETWORK_TRANSPORT, NetworkTransportValues
+from opentelemetry.semconv.attributes.server_attributes import SERVER_ADDRESS, SERVER_PORT
 from opentelemetry.trace import SpanKind, StatusCode, get_tracer
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
@@ -153,10 +160,13 @@ class TestMcpInstrumentor(McpInstrumentorTestBase):
                         MCP_METHOD_NAME: McpMethodNameValues.TOOLS_CALL.value,
                         GEN_AI_TOOL_NAME: "hello",
                         GEN_AI_OPERATION_NAME: GenAiOperationNameValues.EXECUTE_TOOL.value,
-                        GEN_AI_TOOL_CALL_ARGUMENTS: json.dumps({"name": "World"}),
+                        GEN_AI_TOOL_CALL_ARGUMENTS: '{"name":"World"}',
                     },
                 )
                 self.assertIn("Hello, World", tool_span.attributes.get(GEN_AI_TOOL_CALL_RESULT))
+                if transport == "http":
+                    session_span = self._get_span(client_spans, "mcp.session")
+                    self.assertIsNotNone(session_span.attributes.get(MCP_SESSION_ID))
 
     def test_mcp_tool_error(self):
         for transport in ["stdio", "http", "sse"]:
@@ -228,6 +238,34 @@ class TestMcpInstrumentor(McpInstrumentorTestBase):
         self.assertEqual(resource_span.attributes.get(ERROR_TYPE), "McpError")
         self.assertEqual(resource_span.status.status_code, StatusCode.ERROR)
         self.assertIsNotNone(resource_span.attributes.get(RPC_RESPONSE_STATUS_CODE))
+        session_span = self._get_span(client_spans, "mcp.session")
+        self.assertIsNotNone(session_span.attributes.get(ERROR_TYPE))
+        self.assertEqual(session_span.status.status_code, StatusCode.ERROR)
+
+    def test_mcp_http_session_error(self):
+        span_name = "mcp resources/read nonexistent://resource"
+
+        async def run_client(session):
+            await session.initialize()
+            await session.read_resource("nonexistent://resource")
+
+        self.span_exporter.clear()
+        with self.assertRaises(BaseException):
+            asyncio.run(self._run_http_client(run_client))
+
+        client_spans = self.span_exporter.get_finished_spans()
+        server_spans = self._collect_server_spans()
+        session_span = self._get_span(client_spans, "mcp.session")
+        client_span = self._get_span(client_spans, span_name)
+        server_span = self._get_span(server_spans, span_name)
+
+        self.assertEqual(session_span.status.status_code, StatusCode.ERROR)
+        self.assertEqual(client_span.attributes.get(ERROR_TYPE), "McpError")
+        self.assertEqual(client_span.status.description, "Unknown resource: nonexistent://resource")
+        session_id = client_span.attributes.get(MCP_SESSION_ID)
+        self.assertRegex(session_id, r"^[0-9a-f]{32}$")
+        self.assertEqual(session_span.attributes.get(MCP_SESSION_ID), session_id)
+        self.assertEqual(self._get_attr(server_span, MCP_SESSION_ID), session_id)
 
     def _run_transport_test(self, callback, transport, operation_span_name):
         self.span_exporter.clear()
@@ -257,7 +295,12 @@ class TestMcpInstrumentor(McpInstrumentorTestBase):
         server_script = str(Path(__file__).parent / "mcpserver.py")
         otlp_port = str(self.otlp_server.server_port)
 
-        async with stdio_client(StdioServerParameters(command=sys.executable, args=[server_script, otlp_port])) as (
+        # Pass the full environment: stdio_client otherwise starts the server with only a few variables, which drops
+        # LD_LIBRARY_PATH that a setup-python interpreter on self-hosted runners (e.g. CodeBuild) needs to start.
+        server_params = StdioServerParameters(
+            command=sys.executable, args=[server_script, otlp_port], env=dict(os.environ)
+        )
+        async with stdio_client(server_params) as (
             read,
             write,
         ):
@@ -432,20 +475,50 @@ class TestMcpInstrumentorInProcess(McpInstrumentorTestBase):
         self.assertIsNotNone(server_span.attributes.get(CLIENT_ADDRESS))
         self.assertIsNotNone(server_span.attributes.get(CLIENT_PORT))
 
+    def test_server_extracts_context_from_http_headers_when_meta_absent(self):
+        from mcp.shared.message import ServerMessageMetadata  # pylint: disable=import-outside-toplevel
+        from mcp.shared.session import RequestResponder  # pylint: disable=import-outside-toplevel
+        from mcp.types import ClientRequest, PingRequest  # pylint: disable=import-outside-toplevel
+
+        carrier = {}
+        with get_tracer("upstream", tracer_provider=self.tracer_provider).start_as_current_span("upstream"):
+            expected_trace_id = format(trace.get_current_span().get_span_context().trace_id, "032x")
+            self.propagator.inject(carrier)
+
+        request = unittest.mock.Mock()
+        request.headers = carrier
+        incoming_msg = ClientRequest(PingRequest(method="ping")).root
+        responder = unittest.mock.Mock(spec=RequestResponder)
+        responder.message_metadata = ServerMessageMetadata(request_context=request)
+
+        async def run():
+            async def wrapped(*_args, **_kwargs):
+                return None
+
+            await self.instrumentor._server_wrapper._wrap_server_message_handler(
+                wrapped, unittest.mock.Mock(), (responder,), {}, incoming_msg=incoming_msg
+            )
+
+        asyncio.run(run())
+        server_span = self._get_server_span(self.span_exporter.get_finished_spans(), "mcp ping")
+        self.assertEqual(format(server_span.context.trace_id, "032x"), expected_trace_id)
+
     def test_http_span_suppression(self):
-        for suppress_value, expect_post_spans in [("false", True), ("true", False), (None, False)]:
-            label = f"suppress={suppress_value}" if suppress_value else "suppress=default"
-            with self.subTest(label):
+        cases = [
+            ({AWS_INSTRUMENTATION_MCP_SUPPRESS_HTTP_INSTRUMENTATION: "false"}, True, "aws-false"),
+            ({AWS_INSTRUMENTATION_MCP_SUPPRESS_HTTP_INSTRUMENTATION: "true"}, False, "aws-true"),
+            ({OTEL_MCP_SUPPRESS_HTTP_INSTRUMENTATION: "false"}, True, "legacy-false"),
+            ({}, False, "default"),
+        ]
+        for patch_env, expect_post_spans, mode in cases:
+            with self.subTest(mode=mode):
                 self.instrumentor.uninstrument()
                 self.span_exporter.clear()
 
-                patch_env = {}
-                if suppress_value is not None:
-                    patch_env[OTEL_MCP_SUPPRESS_HTTP_INSTRUMENTATION] = suppress_value
-
-                with unittest.mock.patch.dict(os.environ, patch_env):
-                    if suppress_value is None:
-                        os.environ.pop(OTEL_MCP_SUPPRESS_HTTP_INSTRUMENTATION, None)
+                with unittest.mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop(AWS_INSTRUMENTATION_MCP_SUPPRESS_HTTP_INSTRUMENTATION, None)
+                    os.environ.pop(OTEL_MCP_SUPPRESS_HTTP_INSTRUMENTATION, None)
+                    os.environ.update(patch_env)
 
                     self.instrumentor.instrument(tracer_provider=self.tracer_provider, propagators=self.propagator)
                     self.server = self._create_server()
@@ -510,6 +583,157 @@ class TestMcpInstrumentorInProcess(McpInstrumentorTestBase):
         tool_parent_id = format(tool_parent.context.span_id, "016x")
         self.assertEqual(format(tool_call.parent.span_id, "016x"), tool_parent_id)
 
+    def test_prepare_headers_injects_traceparent_when_suppressed(self):
+        """``wrap_prepare_headers`` injects W3C trace context into the headers dict
+        returned by ``_prepare_headers`` when HTTP span suppression is enabled
+        (the default). This is what propagates ``traceparent`` to MCP servers that
+        only read HTTP headers (API Gateways, service meshes, non-Python servers).
+        """
+
+        async def run(session):
+            await session.call_tool("hello", {"name": "World"})
+
+        asyncio.run(self._run_http_inprocess(run))
+        spans = self.span_exporter.get_finished_spans()
+
+        # The server span should have the client tool span as its parent —
+        # proving the injected traceparent carried the right context.
+        client_span = next(s for s in spans if s.name == "mcp tools/call hello" and s.kind == SpanKind.CLIENT)
+        server_span = self._get_server_span(spans, "mcp tools/call hello")
+
+        client_trace_id = format(client_span.context.trace_id, "032x")
+        server_trace_id = (
+            server_span.trace_id.hex()
+            if hasattr(server_span, "trace_id")
+            else format(server_span.context.trace_id, "032x")
+        )
+        self.assertEqual(client_trace_id, server_trace_id, "Server span should be on same trace as client")
+
+    def test_prepare_headers_skips_inject_when_not_suppressed(self):
+        """When ``AWS_INSTRUMENTATION_MCP_SUPPRESS_HTTP_INSTRUMENTATION=false``, the httpx client
+        instrumentation handles header injection itself, so ``wrap_prepare_headers``
+        should NOT inject (to avoid duplicate traceparent writes)."""
+        self.instrumentor.uninstrument()
+        self.span_exporter.clear()
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {AWS_INSTRUMENTATION_MCP_SUPPRESS_HTTP_INSTRUMENTATION: "false"},
+        ):
+            self.instrumentor.instrument(tracer_provider=self.tracer_provider, propagators=self.propagator)
+            self.server = self._create_server()
+
+            # Directly test wrap_prepare_headers behavior:
+            # when suppress=false, it should NOT inject.
+            wrapper = self.instrumentor._client_wrapper
+
+            original_headers = {"mcp-session-id": "test-session"}
+            result = wrapper.wrap_prepare_headers(lambda: dict(original_headers), None, (), {})
+            # Should NOT have traceparent (wrap_prepare_headers only injects when suppressed)
+            self.assertNotIn("traceparent", result)
+
+    def test_client_metadata_should_be_set_correctly_for_async_mcp_requests_across_threads(self):
+        from mcp import types  # pylint: disable=import-outside-toplevel
+        from mcp.client.session import ClientSession  # pylint: disable=import-outside-toplevel
+
+        # Run a master HTTP session and two workers (HTTP and in-process) on separate pool threads.
+        # Each HTTP session must keep its own host, port, and MCP session ID.
+        # Transport metadata must not leak into another session, including one with no transport info.
+        http_ready, inprocess_ready, closed = Future(), Future(), Future()
+        port = self._get_free_port()
+
+        async def run_http_worker(http_worker_session):
+            http_ready.set_result((asyncio.get_running_loop(), http_worker_session))
+            await asyncio.wrap_future(closed)
+
+        async def run_inprocess_worker(inprocess_worker_session):
+            inprocess_ready.set_result((asyncio.get_running_loop(), inprocess_worker_session))
+            await asyncio.wrap_future(closed)
+
+        async def run_master_session():
+            client = self._get_streamable_http_client()
+            async with client(f"http://localhost:{port}/mcp") as streams:
+                async with ClientSession(streams[0], streams[1]) as master_session:
+                    await master_session.initialize()
+                    await master_session.list_tools()
+                    self.span_exporter.clear()
+                    with tracer.start_as_current_span("caller"):
+                        await asyncio.gather(
+                            asyncio.wrap_future(
+                                asyncio.run_coroutine_threadsafe(http_worker_session.list_tools(), http_loop)
+                            ),
+                            master_session.call_tool("hello", {"name": "World"}),
+                            asyncio.wrap_future(
+                                asyncio.run_coroutine_threadsafe(
+                                    inprocess_worker_session.read_resource("test://example"), inprocess_loop
+                                )
+                            ),
+                        )
+
+        tracer = get_tracer("test", tracer_provider=self.tracer_provider)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            http_worker = pool.submit(asyncio.run, self._run_http_inprocess(run_http_worker, port))
+            inprocess_worker = pool.submit(asyncio.run, self._run_inprocess(run_inprocess_worker))
+            try:
+                http_loop, http_worker_session = http_ready.result(timeout=10)
+                inprocess_loop, inprocess_worker_session = inprocess_ready.result(timeout=10)
+                master_worker = pool.submit(asyncio.run, run_master_session())
+                master_worker.result(timeout=10)
+            finally:
+                closed.set_result(None)
+            http_worker.result(timeout=10)
+            inprocess_worker.result(timeout=10)
+
+        finished = self.span_exporter.get_finished_spans()
+        spans = [span for span in finished if span.kind == SpanKind.CLIENT]
+        self.assertEqual(len(spans), 3)
+        caller = self._get_span(finished, "caller")
+        list_span = self._get_span(spans, "mcp tools/list")
+        call_span = self._get_span(spans, "mcp tools/call hello")
+        resource_span = self._get_span(spans, "mcp resources/read test://example")
+        server_list_span = self._get_server_span(finished, "mcp tools/list")
+        server_call_span = self._get_server_span(finished, "mcp tools/call hello")
+        self._assert_span_attrs(
+            list_span,
+            {
+                MCP_METHOD_NAME: "tools/list",
+                MCP_PROTOCOL_VERSION: types.LATEST_PROTOCOL_VERSION,
+                JSONRPC_REQUEST_ID: "1",
+                NETWORK_TRANSPORT: NetworkTransportValues.TCP.value,
+                SERVER_ADDRESS: "127.0.0.1",
+                SERVER_PORT: port,
+                MCP_SESSION_ID: self._get_attr(server_list_span, MCP_SESSION_ID),
+            },
+        )
+        self._assert_span_attrs(
+            call_span,
+            {
+                MCP_METHOD_NAME: "tools/call",
+                MCP_PROTOCOL_VERSION: types.LATEST_PROTOCOL_VERSION,
+                JSONRPC_REQUEST_ID: "2",
+                GEN_AI_TOOL_NAME: "hello",
+                GEN_AI_OPERATION_NAME: GenAiOperationNameValues.EXECUTE_TOOL.value,
+                NETWORK_TRANSPORT: NetworkTransportValues.TCP.value,
+                SERVER_ADDRESS: "localhost",
+                SERVER_PORT: port,
+                MCP_SESSION_ID: self._get_attr(server_call_span, MCP_SESSION_ID),
+            },
+        )
+        self.assertEqual(
+            resource_span.attributes,
+            {
+                MCP_METHOD_NAME: "resources/read",
+                MCP_PROTOCOL_VERSION: types.LATEST_PROTOCOL_VERSION,
+                JSONRPC_REQUEST_ID: "1",
+                MCP_RESOURCE_URI: "test://example",
+            },
+        )
+        self.assertNotIn(MCP_SESSION_ID, resource_span.attributes)
+        self.assertNotEqual(self._get_attr(list_span, MCP_SESSION_ID), self._get_attr(call_span, MCP_SESSION_ID))
+        self.assertEqual(list_span.parent.span_id, caller.context.span_id)
+        self.assertEqual(call_span.parent.span_id, caller.context.span_id)
+        self.assertEqual(resource_span.parent.span_id, caller.context.span_id)
+
     async def _run_inprocess(self, callback, raise_exceptions=False):
         from mcp.server.fastmcp import FastMCP  # pylint: disable=import-outside-toplevel
         from mcp.shared.memory import (  # pylint: disable=import-outside-toplevel
@@ -520,14 +744,15 @@ class TestMcpInstrumentorInProcess(McpInstrumentorTestBase):
         async with create_connected_server_and_client_session(server, raise_exceptions=raise_exceptions) as session:
             await callback(session)
 
-    async def _run_http_inprocess(self, callback):
+    async def _run_http_inprocess(self, callback, port=None):
         # pylint: disable=import-outside-toplevel
         import anyio
         import uvicorn
         from mcp.client.session import ClientSession
 
         client = self._get_streamable_http_client()
-        port = self._get_free_port()
+        if port is None:
+            port = self._get_free_port()
         config = uvicorn.Config(self.server.streamable_http_app(), host="127.0.0.1", port=port, log_level="critical")
         server = uvicorn.Server(config)
 

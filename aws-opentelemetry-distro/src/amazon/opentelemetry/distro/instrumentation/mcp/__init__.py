@@ -13,6 +13,7 @@ from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
 _LOG = logging.getLogger(__name__)
 
 _SESSION_MODULE = "mcp.shared.session"
+_CLIENT_SESSION_MODULE = "mcp.client.session"
 _SERVER_MODULE = "mcp.server.lowlevel.server"
 _STDIO_MODULE = "mcp.client.stdio"
 _HTTP_MODULE = "mcp.client.streamable_http"
@@ -37,7 +38,7 @@ class McpInstrumentor(BaseInstrumentor):
         self._server_wrapper: ServerWrapper | None = None
 
     def instrumentation_dependencies(self) -> Collection[str]:  # pylint: disable=no-self-use
-        return ("mcp >= 1.10.0",)
+        return ("mcp >= 1.10.0, < 2",)
 
     def _instrument(self, **kwargs: Any) -> None:
         tracer_provider = kwargs.get("tracer_provider") or trace.get_tracer_provider()
@@ -47,6 +48,7 @@ class McpInstrumentor(BaseInstrumentor):
 
         _LOG.debug("Instrument MCP client-side session methods.")
 
+        try_wrap(_CLIENT_SESSION_MODULE, "ClientSession.__init__", self._client_wrapper.wrap_client_session_init)
         try_wrap(_SESSION_MODULE, "BaseSession.send_request", self._client_wrapper.wrap_session_send)
         try_wrap(_SESSION_MODULE, "BaseSession.send_notification", self._client_wrapper.wrap_session_send)
 
@@ -76,6 +78,11 @@ class McpInstrumentor(BaseInstrumentor):
             "StreamableHTTPTransport._handle_post_request",
             self._client_wrapper.wrap_handle_post_request,
         )
+        try_wrap(
+            _HTTP_MODULE,
+            "StreamableHTTPTransport._prepare_headers",
+            self._client_wrapper.wrap_prepare_headers,
+        )
 
         _LOG.debug("Instrument MCP server ASGI apps to suppress redundant HTTP spans.")
 
@@ -93,11 +100,13 @@ class McpInstrumentor(BaseInstrumentor):
     def _uninstrument(self, **kwargs: Any) -> None:  # pylint: disable=no-self-use
         try:
             # pylint: disable=import-outside-toplevel
+            from mcp.client import session as client_session
             from mcp.client import sse, stdio, streamable_http
             from mcp.server.fastmcp import server as fastmcp_server
             from mcp.server.lowlevel import server
             from mcp.shared import session
 
+            try_unwrap(client_session.ClientSession, "__init__")
             try_unwrap(session.BaseSession, "send_request")
             try_unwrap(session.BaseSession, "send_notification")
             try_unwrap(server.Server, "_handle_request")
@@ -114,6 +123,10 @@ class McpInstrumentor(BaseInstrumentor):
                 try_unwrap(
                     streamable_http.StreamableHTTPTransport,
                     "_handle_post_request",
+                )
+                try_unwrap(
+                    streamable_http.StreamableHTTPTransport,
+                    "_prepare_headers",
                 )
             try_unwrap(fastmcp_server.FastMCP, "streamable_http_app")
             try_unwrap(fastmcp_server.FastMCP, "sse_app")
