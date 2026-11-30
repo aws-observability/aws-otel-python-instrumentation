@@ -30,6 +30,7 @@ BFS will stop there.
 
 import functools
 import os
+import sys
 from collections import deque
 from pathlib import Path
 from types import CodeType, FunctionType
@@ -130,3 +131,31 @@ def undecorated(func: Any, name: str, path: Optional[str] = None) -> Any:
                     queue.append(value)
 
     return best_match if best_match is not None else func
+
+
+def _module_file(module_name: Optional[str]) -> Optional[str]:
+    """``__file__`` of an already-imported module, or None."""
+    if not module_name:
+        return None
+    module = sys.modules.get(module_name)
+    module_file = getattr(module, "__file__", None) if module is not None else None
+    return module_file if isinstance(module_file, str) and module_file else None
+
+
+def resolve_function_level_target(func: Any, qualified_name: str, module_name: Optional[str] = None) -> Any:
+    """Resolve the plain function whose code object function-level instrumentation arms.
+
+    Walks past decorator wrappers with :func:`undecorated`, disambiguating by the file
+    of ``module_name`` when that module is loaded. Returns None (refuse) when the result
+    is not a plain Python function whose ``co_name`` equals the requested function name.
+    That is the case for a decorator wrapper that does not expose the user function
+    (no ``functools.wraps`` / closure path): arming it would instrument the wrapper's
+    code object, which is shared by every function that uses the same decorator.
+    """
+    name = qualified_name.rsplit(".", 1)[-1]
+    resolved = undecorated(func, name=name, path=_module_file(module_name))
+    if not isinstance(resolved, FunctionType):
+        return None
+    if resolved.__code__.co_name != name:
+        return None
+    return resolved

@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import CodeType, FunctionType
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -43,7 +43,12 @@ from amazon.opentelemetry.distro.debugger._snapshot_models import (
 from amazon.opentelemetry.distro.debugger._snapshot_serializer import SnapshotSerializer
 from amazon.opentelemetry.distro.debugger._stack_utils import capture_stack_frames
 from amazon.opentelemetry.distro.debugger.instrumentation_engine._instrumentation_engine import InstrumentationEngine
-from amazon.opentelemetry.distro.debugger.instrumentation_engine._undecorate import undecorated
+from amazon.opentelemetry.distro.debugger.instrumentation_engine._invocation_state import (
+    InvocationState,
+    InvocationStateStore,
+    read_arguments,
+)
+from amazon.opentelemetry.distro.debugger.instrumentation_engine._undecorate import resolve_function_level_target
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.semconv._incubating.attributes.deployment_attributes import DEPLOYMENT_ENVIRONMENT_NAME
@@ -52,12 +57,11 @@ from opentelemetry.semconv.resource import ResourceAttributes
 logger = logging.getLogger(__name__)
 
 # Global name for the breakpoint handler function injected into function globals
+# (line-level breakpoints only).
 _HANDLER_NAME = "_breakpoint_handler"
 # Global name for the locals() builtin injected into function globals
+# (line-level breakpoints only).
 _LOCALS_NAME = "_breakpoint_locals"
-# Global name for the function-level (PROBE / function-level BREAKPOINT)
-# event dispatcher injected into function globals.
-_FUNCTION_HANDLER_NAME = "_function_event_handler"
 
 # Attribute stamped on the symbol the manager hands us at enable time, pointing
 # at the real (undecorated) function object whose state we keyed. disable reads
@@ -84,23 +88,33 @@ class InjectionState:
     """
     Tracks bytecode injection state for a function.
 
-    Only stores what's needed for restoration and callback:
+    The function's ``__code__`` is always derived from ``original_code`` (the true,
+    never-rewritten code) plus whatever is currently configured:
+
+        code = function_wrap(line_inject(original_code))
+
+    where either layer is skipped when not configured. Enabling or disabling either
+    kind of instrumentation rebuilds from ``original_code``; when neither remains the
+    original code object is restored and the state is dropped.
+
     - original_code: To restore the function's original bytecode
     - function_ref: To access the function for restoration and cleanup
     - function_key: For constructing breakpoint_key in callback
+    - line_numbers: Lines with armed line-level breakpoints (empty when none)
     - function_metadata: Populated only when function-level instrumentation
       is armed; line-only callers leave this None. Bag fields:
       module_name, qualified_name, capture_config, location_hash,
-      instrumentation_type, file_path, unique_local_names (3-tuple).
+      instrumentation_type, file_path.
     """
 
     original_code: CodeType
     function_ref: Optional[FunctionType]
     function_key: str
     function_metadata: Optional[Dict[str, Any]] = None
+    line_numbers: Set[int] = field(default_factory=set)
 
 
-class BytecodeInjectionEngine(InstrumentationEngine):
+class BytecodeInjectionEngine(InstrumentationEngine):  # pylint: disable=too-many-instance-attributes
     """
     Bytecode injection engine for line-level debugging on Python 3.10-3.11.
 
@@ -109,6 +123,9 @@ class BytecodeInjectionEngine(InstrumentationEngine):
     - Stores original code for restoration
     - Thread-safe for concurrent operations
     - Gracefully degrades on errors
+    - Function-level instrumentation adds no locals and no module globals to user
+      code: the hooks are embedded as constants of the rewritten code object, so a
+      frame still running rewritten code after disarm keeps a valid (no-op) hook.
     """
 
     def __init__(self):
@@ -122,12 +139,17 @@ class BytecodeInjectionEngine(InstrumentationEngine):
         # may invoke user __repr__ / OTel resource lookup; if either is itself
         # PROBE'd, the inner call must short-circuit on the same thread.
         self._function_reentrancy_guard = threading.local()
+        # Per-invocation function-level state (start time, entry arguments), keyed
+        # by id() of the executing frame; holds no reference to the frame or its
+        # locals. Bounded; see _invocation_state.
+        self._invocations = InvocationStateStore()
         # Maps (function_key, line_number) to location_hash for span events
         self._location_hashes: Dict[tuple, str] = {}
         # Maps (function_key, line_number) to CaptureConfig for filtering captured data
         self._capture_configs: Dict[tuple, CaptureConfig] = {}
         # Maps (function_key, 0) to "PROBE" or "BREAKPOINT" for function-level
-        # snapshots. O(1) lookup in the hot _handle_function_event path.
+        # snapshots. Presence of the key also means "function-level is armed for
+        # function_key"; hooks running in stale code check it and no-op otherwise.
         self._instrumentation_types: Dict[tuple, str] = {}
 
         if not IS_BYTECODE_INSTALLED:
@@ -164,7 +186,40 @@ class BytecodeInjectionEngine(InstrumentationEngine):
         """Check if bytecode injection is supported (Python 3.10-3.11)."""
         return (3, 10) <= sys.version_info < (3, 12) and IS_BYTECODE_INSTALLED
 
-    def enable_breakpoints_for_function(
+    def _build_code(self, state: InjectionState, line_numbers: Set[int], function_level: bool) -> Optional[CodeType]:
+        """Build ``function_wrap(line_inject(original_code))`` for the given layers.
+
+        Returns the original code object when neither layer is requested, and None
+        when a requested layer could not be built (the caller leaves the function as is).
+        """
+        code = state.original_code
+        if line_numbers:
+            injected, _ = self._create_code_with_breakpoints(code, line_numbers, state.function_key)
+            if injected is None:
+                return None
+            code = injected
+        if function_level:
+            wrapped = self._create_code_with_function_wrap(code, state.function_key)
+            if wrapped is None:
+                return None
+            code = wrapped
+        return code
+
+    def _line_globals_still_needed(self, globals_obj: dict, excluding_id: int) -> bool:
+        """True if another function sharing ``globals_obj`` still has line breakpoints armed.
+
+        Only line-level injection loads _HANDLER_NAME / _LOCALS_NAME from module globals,
+        so only those states keep the injected globals alive.
+        """
+        return any(
+            other_id != excluding_id
+            and other.line_numbers
+            and other.function_ref is not None
+            and other.function_ref.__globals__ is globals_obj
+            for other_id, other in self._injection_states.items()
+        )
+
+    def enable_breakpoints_for_function(  # pylint: disable=too-many-locals
         self,
         code: CodeType,
         func: FunctionType,
@@ -177,6 +232,8 @@ class BytecodeInjectionEngine(InstrumentationEngine):
         Enable multiple breakpoints for a function atomically.
 
         Injects all breakpoints into the function's bytecode in a single operation.
+        If function-level instrumentation is armed on the same function it is kept:
+        the code is rebuilt from the original as function_wrap(line_inject(original)).
 
         Args:
             code: Code object of the function
@@ -196,25 +253,26 @@ class BytecodeInjectionEngine(InstrumentationEngine):
         try:
             func_id = id(func)
 
-            # Create new bytecode with injected breakpoints outside the lock since it doesn't modify shared state
-            new_code, actually_injected = self._create_code_with_breakpoints(code, line_numbers, function_key)
-
-            if new_code is None:
-                logger.warning("Failed to inject breakpoints for %s", function_key)
-                return
-
             with self._lock:
-                if func_id not in self._injection_states:
-                    self._injection_states[func_id] = InjectionState(
-                        original_code=code, function_ref=func, function_key=function_key
-                    )
-                    logger.debug("%s entry added to _injection_states for %s", func_id, function_key)
+                existing = self._injection_states.get(func_id)
+                state = existing or InjectionState(original_code=code, function_ref=func, function_key=function_key)
+                wanted_lines = set(state.line_numbers) | set(line_numbers)
 
-                # Update function code directly
-                func.__code__ = new_code
-                # Ensure handler is in globals
+                new_code = self._build_code(state, wanted_lines, state.function_metadata is not None)
+                if new_code is None:
+                    logger.warning("Failed to inject breakpoints for %s", function_key)
+                    return
+
+                if existing is None:
+                    self._injection_states[func_id] = state
+                    logger.debug("%s entry added to _injection_states for %s", func_id, function_key)
+                state.line_numbers = wanted_lines
+
+                # Install the globals the injected line-BP bytecode loads BEFORE the new
+                # code becomes reachable, so a concurrent call can never hit a NameError.
                 func.__globals__[_HANDLER_NAME] = self._breakpoint_handler
                 func.__globals__[_LOCALS_NAME] = locals
+                func.__code__ = new_code
 
                 # Store location hashes and capture configs for each line
                 if line_location_hashes:
@@ -224,24 +282,21 @@ class BytecodeInjectionEngine(InstrumentationEngine):
                     for line_num, capture_config in line_capture_configs.items():
                         self._capture_configs[(function_key, line_num)] = capture_config
 
-                logger.debug(
-                    "Enabled %d breakpoints for %s at lines: %s",
-                    len(actually_injected),
-                    function_key,
-                    actually_injected,
-                )
+                logger.debug("Enabled breakpoints for %s at lines: %s", function_key, sorted(wanted_lines))
 
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.error("Error enabling breakpoints for %s: %s", function_key, exc, exc_info=True)
 
     def disable_breakpoints_for_function(self, code: CodeType, func: FunctionType) -> None:
         """
-        Disable ALL breakpoints for a function and restore it to original state.
+        Disable ALL line-level breakpoints for a function.
 
-        This is an all-or-nothing operation that:
-        - Removes ALL active breakpoints for the function
-        - Restores the function to its original (uninstrumented) bytecode
-        - Cleans up injected globals and engine-specific state
+        This is an all-or-nothing operation for line-level breakpoints that:
+        - Removes ALL active line breakpoints for the function
+        - Restores the function to its original (uninstrumented) bytecode, or, when
+          function-level instrumentation is still armed on the same function,
+          rebuilds the code with only the function-level wrap
+        - Cleans up injected globals and line-level engine state
 
         Args:
             code: Code object of the function
@@ -255,50 +310,48 @@ class BytecodeInjectionEngine(InstrumentationEngine):
             func_id = id(func)
 
             with self._lock:
-                if func_id not in self._injection_states:
+                state = self._injection_states.get(func_id)
+                if state is None:
                     logger.debug("No injection state for %s", code.co_name)
                     return
 
-                function_key = self._injection_states[func_id].function_key
+                function_key = state.function_key
+                state.line_numbers = set()
 
-                state = self._injection_states[func_id]
+                if state.function_metadata is not None:
+                    # Keep function-level armed: rebuild without the line layer.
+                    rebuilt = self._build_code(state, set(), True)
+                    func.__code__ = rebuilt if rebuilt is not None else state.original_code
+                    if rebuilt is None:
+                        self._drop_function_level_locked(state)
+                        del self._injection_states[func_id]
+                else:
+                    # Restore original code (removes all breakpoints)
+                    func.__code__ = state.original_code
+                    del self._injection_states[func_id]
 
-                # Restore original code (removes all breakpoints)
-                func.__code__ = state.original_code
-
-                # Clean up injected globals, but only if no OTHER instrumented function
-                # shares this module's globals dict. Two functions defined in the same
-                # module share one __globals__; popping the handler while a sibling is
-                # still instrumented would make the sibling's injected LOAD_GLOBAL raise
-                # NameError inside user code. Compare by identity since dicts aren't hashable.
-                target_globals_id = id(func.__globals__)
-                shared_by_other = any(
-                    other_id != func_id
-                    and other_state.function_ref is not None
-                    and id(other_state.function_ref.__globals__) == target_globals_id
-                    for other_id, other_state in self._injection_states.items()
-                )
-                if not shared_by_other:
+                # Clean up injected globals, but only if no OTHER function sharing this
+                # module's globals dict still has line breakpoints. Popping the handler
+                # while a sibling is still instrumented would make the sibling's injected
+                # LOAD_GLOBAL raise NameError inside user code.
+                if not self._line_globals_still_needed(func.__globals__, func_id):
                     func.__globals__.pop(_HANDLER_NAME, None)
                     func.__globals__.pop(_LOCALS_NAME, None)
 
-                # Clean up location hashes and capture configs for this function
-                keys_to_remove = [key for key in self._location_hashes if key[0] == function_key]
-                for key in keys_to_remove:
+                # Clean up line-level location hashes and capture configs for this
+                # function. Line 0 belongs to function-level instrumentation and is
+                # managed by enable/disable_function_level_instrumentation.
+                for key in [key for key in self._location_hashes if key[0] == function_key and key[1] != 0]:
                     del self._location_hashes[key]
-                config_keys_to_remove = [key for key in self._capture_configs if key[0] == function_key]
-                for key in config_keys_to_remove:
+                for key in [key for key in self._capture_configs if key[0] == function_key and key[1] != 0]:
                     del self._capture_configs[key]
-                self._instrumentation_types.pop((function_key, 0), None)
 
-                # Clean up state
-                del self._injection_states[func_id]
-                logger.debug("Disabled all breakpoints for %s", function_key)
+                logger.debug("Disabled all line breakpoints for %s", function_key)
 
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.error("Error disabling breakpoints for %s: %s", code.co_name, exc, exc_info=True)
 
-    def enable_function_level_instrumentation(  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches
+    def enable_function_level_instrumentation(  # pylint: disable=too-many-arguments,too-many-locals
         self,
         code: CodeType,
         func: FunctionType,
@@ -314,8 +367,15 @@ class BytecodeInjectionEngine(InstrumentationEngine):
         Wraps the function body with entry/return/unwind hooks via in-place
         ``func.__code__`` mutation; handles plain functions and generators /
         coroutines / async generators (the wrap is spliced after the preamble).
+        Line breakpoints already armed on the same function are preserved.
 
-        Returns True on successful arm, False on rewrite failure.
+        The rewrite adds no local variables and no module globals: the hook
+        callables are constants of the new code object, and per-invocation state
+        lives in the engine keyed by the executing frame.
+
+        Returns True on successful arm, False on rewrite failure or when the real
+        user function cannot be identified (e.g. a decorator wrapper without
+        ``functools.wraps``); the manager then falls back to the setattr wrapper.
         """
         if not self._initialized:
             return False
@@ -324,76 +384,28 @@ class BytecodeInjectionEngine(InstrumentationEngine):
         # to the real user function. Without this, instrumenting a decorated
         # symbol like `@login_required def my_view(...)` rewrites the
         # decorator's wrapper, not my_view, and snapshots report the wrong
-        # location. Falls back to func when no deeper match is found.
+        # location. Refuses (None) if no function with the requested name is found.
         outer_symbol = func  # the object the manager holds and will pass back to disable
-        resolved = undecorated(func, name=qualified_name.rsplit(".", 1)[-1], path=code.co_filename)
-        if isinstance(resolved, FunctionType) and resolved is not func:
-            func = resolved
-            code = func.__code__
-
-        # Stamp the outer symbol with a direct reference to the resolved target,
-        # so disable can recover the exact keyed object by identity instead of
-        # re-deriving or scanning. Best-effort: some callables reject setattr.
-        if outer_symbol is not func:
-            try:
-                outer_symbol.__dict__[_RESOLVED_TARGET_ATTR] = func
-            except Exception:  # pylint: disable=broad-exception-caught
-                pass
+        resolved = resolve_function_level_target(func, qualified_name, module_name)
+        if resolved is None:
+            logger.debug("Function-level target for %s could not be resolved; refusing engine arm", function_key)
+            return False
+        func = resolved
+        code = func.__code__
 
         try:
             with self._lock:
                 func_id = id(func)
-                # Idempotent re-arm: if already armed, restore original first
-                # so we can rewrite cleanly with possibly-updated config.
                 existing = self._injection_states.get(func_id)
-                if existing is not None and existing.function_metadata is not None:
-                    try:
-                        if existing.function_ref is not None:
-                            existing.function_ref.__code__ = existing.original_code
-                    except Exception as exc:  # pylint: disable=broad-exception-caught
-                        logger.debug("Re-arm restore-original failed for %s: %s", function_key, exc)
+                state = existing or InjectionState(original_code=code, function_ref=func, function_key=function_key)
 
-                rewrite = self._create_code_with_function_wrap(code, function_key)
-                if rewrite is None:
+                # Rebuild from the true original with the function-level wrap on top of
+                # whatever line breakpoints are armed (idempotent re-arm with new config).
+                new_code = self._build_code(state, state.line_numbers, True)
+                if new_code is None:
                     return False
-                new_code, unique_local_names = rewrite
 
-                # Inject globals (idempotent). Line-BP path may also inject
-                # _HANDLER_NAME / _LOCALS_NAME for the same func; share without
-                # clobbering.
-                func.__globals__.setdefault(_FUNCTION_HANDLER_NAME, self._function_event_handler)
-                func.__globals__.setdefault(_LOCALS_NAME, locals)
-
-                func.__code__ = new_code
-
-                # Record state. If a line-BP InjectionState already exists for
-                # this func, just attach metadata; otherwise create a new one.
-                if existing is None:
-                    self._injection_states[func_id] = InjectionState(
-                        original_code=code,
-                        function_ref=func,
-                        function_key=function_key,
-                        function_metadata={
-                            "module_name": module_name,
-                            "qualified_name": qualified_name,
-                            "capture_config": capture_config,
-                            "location_hash": location_hash,
-                            "instrumentation_type": instrumentation_type,
-                            "file_path": code.co_filename,
-                            "unique_local_names": unique_local_names,
-                        },
-                    )
-                else:
-                    existing.function_metadata = {
-                        "module_name": module_name,
-                        "qualified_name": qualified_name,
-                        "capture_config": capture_config,
-                        "location_hash": location_hash,
-                        "instrumentation_type": instrumentation_type,
-                        "file_path": code.co_filename,
-                        "unique_local_names": unique_local_names,
-                    }
-
+                # Publish config before the new code becomes reachable.
                 if capture_config is not None:
                     self._capture_configs[(function_key, 0)] = capture_config
                 else:
@@ -403,6 +415,27 @@ class BytecodeInjectionEngine(InstrumentationEngine):
                 else:
                     self._location_hashes.pop((function_key, 0), None)
                 self._instrumentation_types[(function_key, 0)] = instrumentation_type or "PROBE"
+                state.function_metadata = {
+                    "module_name": module_name,
+                    "qualified_name": qualified_name,
+                    "capture_config": capture_config,
+                    "location_hash": location_hash,
+                    "instrumentation_type": instrumentation_type,
+                    "file_path": code.co_filename,
+                }
+                if existing is None:
+                    self._injection_states[func_id] = state
+
+                func.__code__ = new_code
+
+                # Stamp the outer symbol with a direct reference to the resolved target,
+                # so disable can recover the exact keyed object by identity instead of
+                # re-deriving or scanning. Best-effort: some callables reject setattr.
+                if outer_symbol is not func:
+                    try:
+                        outer_symbol.__dict__[_RESOLVED_TARGET_ATTR] = func
+                    except Exception:  # pylint: disable=broad-exception-caught
+                        pass
 
                 logger.debug("Armed function-level instrumentation for %s", function_key)
                 return True
@@ -411,12 +444,25 @@ class BytecodeInjectionEngine(InstrumentationEngine):
             logger.error("Error arming function-level instrumentation for %s: %s", function_key, exc, exc_info=True)
             return False
 
-    def disable_function_level_instrumentation(  # pylint: disable=too-many-branches
-        self, code: CodeType, func: Optional[FunctionType] = None
-    ) -> None:
-        """Disarm function-level instrumentation. Restores the original
-        __code__ and prunes function-level config entries; preserves any
-        line-level BP state armed independently on the same function."""
+    def _drop_function_level_locked(self, state: InjectionState) -> None:
+        """Forget function-level config for ``state`` and any in-flight invocations of it."""
+        function_key = state.function_key
+        self._capture_configs.pop((function_key, 0), None)
+        self._location_hashes.pop((function_key, 0), None)
+        self._instrumentation_types.pop((function_key, 0), None)
+        state.function_metadata = None
+        # Frames still running the rewritten code will call the (now no-op) hooks;
+        # their recorded entries would otherwise only be released on their exit.
+        self._invocations.discard_owner(function_key)
+
+    def disable_function_level_instrumentation(self, code: CodeType, func: Optional[FunctionType] = None) -> None:
+        """Disarm function-level instrumentation.
+
+        Rebuilds the code from the original without the function-level wrap (keeping
+        any line breakpoints armed independently on the same function), or restores the
+        original ``__code__`` when nothing else is armed. Prunes function-level config
+        and per-invocation entries. Frames still executing the rewritten code keep
+        running it to completion; its embedded hooks become no-ops."""
         if not self._initialized:
             return
         if func is None:
@@ -445,33 +491,20 @@ class BytecodeInjectionEngine(InstrumentationEngine):
                     return  # not armed for function-level
 
                 function_key = state.function_key
-                try:
-                    if state.function_ref is not None:
-                        state.function_ref.__code__ = state.original_code
-                except Exception as exc:  # pylint: disable=broad-exception-caught
-                    logger.debug("Restore-original failed during disable for %s: %s", function_key, exc)
+                self._drop_function_level_locked(state)
 
-                self._capture_configs.pop((function_key, 0), None)
-                self._location_hashes.pop((function_key, 0), None)
-                self._instrumentation_types.pop((function_key, 0), None)
-                state.function_metadata = None
-
-                # If no line-BPs armed for this func, drop the InjectionState.
-                line_keys = [k for k in self._capture_configs if k[0] == function_key]
-                if not line_keys:
+                target_func = state.function_ref
+                if state.line_numbers:
+                    rebuilt = self._build_code(state, state.line_numbers, False)
+                    if target_func is not None:
+                        target_func.__code__ = rebuilt if rebuilt is not None else state.original_code
+                    if rebuilt is None:
+                        state.line_numbers = set()
+                        del self._injection_states[func_id]
+                else:
+                    if target_func is not None:
+                        target_func.__code__ = state.original_code
                     del self._injection_states[func_id]
-                    # Refcount-clear injected globals only when no other
-                    # state for the same module needs them.
-                    if state.function_ref is not None:
-                        globals_obj = state.function_ref.__globals__
-                        still_used = any(
-                            other.function_ref is not None and other.function_ref.__globals__ is globals_obj
-                            for other in self._injection_states.values()
-                        )
-                        if not still_used:
-                            globals_obj.pop(_FUNCTION_HANDLER_NAME, None)
-                            globals_obj.pop(_LOCALS_NAME, None)
-                            globals_obj.pop(_HANDLER_NAME, None)
 
                 logger.debug("Disarmed function-level instrumentation for %s", function_key)
 
@@ -631,103 +664,104 @@ class BytecodeInjectionEngine(InstrumentationEngine):
             logger.error("Error in breakpoint handler at %s:%s: %s", function_key, line_number, exc, exc_info=True)
 
     # Function-level (PROBE / function-level BREAKPOINT) runtime hooks.
-    # Single dispatcher named in injected globals; private handlers below.
-    # All three short-circuit on the per-thread reentrancy guard so user
-    # __repr__ / OTel resource lookup invoked during snapshot serialization
-    # cannot recursively re-enter the handler chain on the same thread.
+    #
+    # The rewritten code calls these three bound methods directly; they are embedded
+    # as constants of the rewritten code object (LOAD_CONST), never looked up through
+    # module globals. A frame that keeps running rewritten code after the function
+    # was disarmed therefore always has a valid hook, which simply finds no armed
+    # config / no recorded entry and returns.
+    #
+    # Each hook is called from the instrumented frame, so sys._getframe(1) is that
+    # frame. Per-invocation state is keyed by its id() (stable for the whole
+    # invocation, across generator/coroutine suspension and threads); the frame
+    # itself is never retained. All hooks short-circuit on the per-thread reentrancy
+    # guard so user __repr__ / OTel resource lookup invoked during snapshot
+    # serialization cannot recursively re-enter the handler chain on the same thread.
+    # None of them may raise into user code.
 
-    def _function_event_handler(self, function_key: str, event: str, *args):
-        """Single dispatch surface installed in instrumented function globals.
+    def _function_entry_hook(self, function_key: str) -> None:
+        """Function entry: rate-limit check, start time, argument capture.
 
-        Returns:
-            entry: (start_ns: int, entry_context: Optional[CapturedContext])
-                   The bytecode UNPACK_SEQUENCE-2 stores both into local slots.
-            exit / unwind: None (POP_TOP discards in injected bytecode).
-        """
-        if event == "entry":
-            return self._function_entry_event_handler(function_key, args[0])
-        if event == "exit":
-            return self._function_exit_event_handler(function_key, args[0], args[1], args[2])
-        if event == "unwind":
-            return self._function_unwind_event_handler(function_key, args[0], args[1])
-        return None
-
-    def _function_entry_event_handler(
-        self, function_key: str, locals_dict: Dict[str, Any]
-    ) -> Tuple[int, Optional[CapturedContext]]:
-        """Stamp start_ns and capture entry args. Always returns a non-zero
-        start_ns so the exit/unwind handlers can compute a duration; the
-        entry_context may be None on serializer error or reentrancy."""
-        start_ns = time.time_ns()
-        if getattr(self._function_reentrancy_guard, "active", False):
-            return start_ns, None
+        Every path either records a fresh entry for this frame or discards whatever is
+        stored at its id, so a stale entry can never be attributed to this invocation."""
+        frame = None
+        recorded = False
         try:
+            frame = sys._getframe(1)  # pylint: disable=protected-access
+            if getattr(self._function_reentrancy_guard, "active", False):
+                return
+            if (function_key, 0) not in self._instrumentation_types:
+                return  # stale rewritten code still running after disarm
+            start_ns = time.time_ns()
             self._function_reentrancy_guard.active = True
-            entry_context = self._build_entry_context(function_key, locals_dict)
+            try:
+                # Hit-count / rate-limit gate first: skip all capture work when limited.
+                if self._hit_count_callback and not self._hit_count_callback(f"{function_key}:0"):
+                    return
+                entry_context = self._build_entry_context(function_key, frame)
+                self._invocations.record(frame, function_key, function_key, start_ns, entry_context)
+                recorded = True
+            finally:
+                self._function_reentrancy_guard.active = False
         except Exception as exc:  # pylint: disable=broad-exception-caught
-            logger.debug("Error capturing entry context for %s: %s", function_key, exc)
-            entry_context = None
+            logger.debug("Error in function entry hook for %s: %s", function_key, exc)
         finally:
-            self._function_reentrancy_guard.active = False
-        return start_ns, entry_context
+            if frame is not None and not recorded:
+                try:
+                    self._invocations.discard(frame)
+                except Exception:  # pylint: disable=broad-exception-caught
+                    pass
+            del frame
 
-    def _function_exit_event_handler(
-        self,
-        function_key: str,
-        retval: Any,
-        start_ns: int,
-        entry_context: Optional[CapturedContext],
-    ) -> None:
-        """Build and emit a normal-return Snapshot for function-level."""
-        if getattr(self._function_reentrancy_guard, "active", False):
-            return
+    def _function_exit_hook(self, retval: Any) -> None:
+        """Normal return: emit the snapshot for the invocation recorded at entry."""
+        frame = None
         try:
+            frame = sys._getframe(1)  # pylint: disable=protected-access
+            state = self._invocations.pop(frame)
+            if state is None or getattr(self._function_reentrancy_guard, "active", False):
+                return
             self._function_reentrancy_guard.active = True
-            self._handle_function_event(
-                function_key=function_key,
-                start_ns=start_ns,
-                entry_context=entry_context,
-                retval=retval,
-                thrown=None,
-            )
+            try:
+                self._handle_function_event(state, retval=retval, thrown=None)
+            finally:
+                self._function_reentrancy_guard.active = False
         except Exception as exc:  # pylint: disable=broad-exception-caught
-            logger.error("Error in PY_RETURN-equivalent handler for %s: %s", function_key, exc, exc_info=True)
+            logger.error("Error in function exit hook: %s", exc, exc_info=True)
         finally:
-            self._function_reentrancy_guard.active = False
+            del frame
 
-    def _function_unwind_event_handler(
-        self,
-        function_key: str,
-        start_ns: int,
-        entry_context: Optional[CapturedContext],
-    ) -> None:
-        """SETUP_FINALLY handler runtime: capture sys.exc_info BEFORE the guard
-        check (so reentrant calls still see the live exception via the bytecode
-        path's RERAISE)."""
-        exc_type, exc_value, exc_tb = sys.exc_info()
-        if exc_value is not None and isinstance(exc_value, _LIFECYCLE_TEARDOWN_EXCEPTIONS):
-            return
-        if getattr(self._function_reentrancy_guard, "active", False):
-            return
+    def _function_unwind_hook(self, exc_value: BaseException) -> None:
+        """Exception escaping the function: emit the snapshot with the throwable.
+
+        The exception object is passed by the rewritten code (it is not read from
+        sys.exc_info(), and the thread's handled-exception state is never touched)."""
+        frame = None
         try:
+            frame = sys._getframe(1)  # pylint: disable=protected-access
+            state = self._invocations.pop(frame)
+            if state is None or getattr(self._function_reentrancy_guard, "active", False):
+                return
+            if isinstance(exc_value, _LIFECYCLE_TEARDOWN_EXCEPTIONS):
+                return
             self._function_reentrancy_guard.active = True
-            self._handle_function_event(
-                function_key=function_key,
-                start_ns=start_ns,
-                entry_context=entry_context,
-                retval=None,
-                thrown=(exc_type, exc_value, exc_tb),
-            )
+            try:
+                thrown = (type(exc_value), exc_value, getattr(exc_value, "__traceback__", None))
+                self._handle_function_event(state, retval=None, thrown=thrown)
+            finally:
+                self._function_reentrancy_guard.active = False
         except Exception as exc:  # pylint: disable=broad-exception-caught
-            logger.error("Error in PY_UNWIND-equivalent handler for %s: %s", function_key, exc, exc_info=True)
+            logger.error("Error in function unwind hook: %s", exc, exc_info=True)
         finally:
-            self._function_reentrancy_guard.active = False
+            del frame
 
-    def _build_entry_context(self, function_key: str, locals_dict: Dict[str, Any]) -> Optional[CapturedContext]:
-        """Filter & serialize argument locals at function entry.
+    def _build_entry_context(self, function_key: str, frame: Any) -> Optional[CapturedContext]:
+        """Filter & serialize the function's arguments at function entry.
 
-        Function-entry capture is keyed by ``capture_arguments`` (None = don't
-        capture, [] = all, [names] = named only) — the same field the
+        Only parameters of the function are considered (positional, keyword-only,
+        *args, **kwargs); other locals, cell and free variables are never reported as
+        arguments. Function-entry capture is keyed by ``capture_arguments`` (None =
+        don't capture, [] = all, [names] = named only) — the same field the
         sys.monitoring engine reads. (Line-level breakpoints use the separate
         ``capture_locals`` field; the two must not be conflated, or a PROBE that
         sets only ``capture_arguments`` would capture nothing.)"""
@@ -743,12 +777,16 @@ class BytecodeInjectionEngine(InstrumentationEngine):
             max_collection_size=capture_config.max_collection_width if capture_config else DEFAULT_MAX_COLLECTION_WIDTH,
         )
 
+        try:
+            arguments_dict = read_arguments(frame)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.debug("Failed to read entry args for %s: %s", function_key, exc)
+            arguments_dict = {}
         filtered = {
             k: v
-            for k, v in locals_dict.items()
+            for k, v in arguments_dict.items()
             if not (
-                k.startswith("_di_")  # exclude our own injected slots
-                or inspect.isfunction(v)
+                inspect.isfunction(v)
                 or inspect.ismodule(v)
                 or inspect.isclass(v)
                 or inspect.ismethod(v)
@@ -764,20 +802,20 @@ class BytecodeInjectionEngine(InstrumentationEngine):
             arguments = {}
         return CapturedContext(arguments=arguments if arguments else None)
 
-    def _handle_function_event(  # pylint: disable=too-many-locals,too-many-arguments
+    def _handle_function_event(  # pylint: disable=too-many-locals
         self,
-        function_key: str,
-        start_ns: int,
-        entry_context: Optional[CapturedContext],
+        state: InvocationState,
         retval: Any,
         thrown: Optional[Tuple[Any, Any, Any]],
     ) -> None:
         """Build and emit a function-level Snapshot. Mutually exclusive:
-        retval is set on the normal path, thrown on the exception path."""
-        # Hit-count gate first — skip all expensive work if rate-limited.
-        breakpoint_key = f"{function_key}:0"
-        if self._hit_count_callback and not self._hit_count_callback(breakpoint_key):
-            return
+        retval is set on the normal path, thrown on the exception path.
+
+        The hit-count / rate-limit decision was already made at entry (an
+        invocation is only recorded when capture was allowed)."""
+        function_key = state.function_key
+        if (function_key, 0) not in self._instrumentation_types:
+            return  # disarmed while this invocation was in flight
 
         capture_config = self._capture_configs.get((function_key, 0))
         location_hash = self._location_hashes.get((function_key, 0))
@@ -815,7 +853,7 @@ class BytecodeInjectionEngine(InstrumentationEngine):
             except Exception as exc:  # pylint: disable=broad-exception-caught
                 logger.debug("Failed to serialize return value for %s: %s", function_key, exc)
 
-        captures = Captures(entry=entry_context, return_context=return_context)
+        captures = Captures(entry=state.entry_context, return_context=return_context)
 
         trace_ctx = None
         try:
@@ -836,6 +874,7 @@ class BytecodeInjectionEngine(InstrumentationEngine):
         if capture_config and capture_config.capture_stack_trace:
             stack = capture_stack_frames(capture_config.max_stack_frames)
 
+        start_ns = state.start_ns
         duration_ns = max(0, time.time_ns() - start_ns) if start_ns else 0
 
         snapshot = Snapshot(
@@ -1051,48 +1090,40 @@ class BytecodeInjectionEngine(InstrumentationEngine):
             Instr("POP_TOP"),
         ]
 
-    # Function-level instrumentation bytecode rewrite (3.10).
-    # 3.11 lands in a follow-up commit that uses ConcreteBytecode +
-    # exception_table since the high-level API forbids nested TryBegin.
+    # Function-level instrumentation bytecode rewrite.
+    #
+    # The rewrite never adds local variables (co_varnames / co_nlocals are unchanged,
+    # so locals() and frame.f_locals only show user names) and never references module
+    # globals: the three hooks are bound methods loaded with LOAD_CONST. The return
+    # value and the escaping exception are passed to the hooks straight from the value
+    # stack. The thread's handled-exception state (sys.exc_info()) is never modified.
 
-    @staticmethod
-    def _unique_local_name(code: CodeType, base: str, taken: Set[str]) -> str:
-        """Return a local-slot name not already used by `code` and not in `taken`."""
-        existing = set(code.co_varnames) | set(code.co_freevars) | set(code.co_cellvars) | taken
-        if base not in existing:
-            return base
-        suffix = 1
-        while f"{base}_{suffix}" in existing:
-            suffix += 1
-        return f"{base}_{suffix}"
-
-    def _create_code_with_function_wrap(  # pylint: disable=too-many-locals
+    def _create_code_with_function_wrap(
         self,
         code: CodeType,
         function_key: str,
-    ) -> Optional[tuple]:
+    ) -> Optional[CodeType]:
         """Wrap a function body with entry / exit / unwind hooks.
 
-        Returns (new_code, unique_local_names) on success, None on failure or
-        refusal. unique_local_names is the 3-tuple (start_ns, entry_ctx, retval)
-        of slot names to be stored on InjectionState for restoration audits.
+        Returns the new code object on success, None on failure or refusal.
 
         Bytecode shape (3.10):
-            <pre-init three locals to None>
+            [GEN_START]                       (generators / coroutines only)
             SETUP_FINALLY @handler_label
-            <call entry hook -> (start_ns, entry_ctx); store both>
+            LOAD_CONST entry_hook; LOAD_CONST function_key; CALL_FUNCTION 1; POP_TOP
             <user body, with each RETURN_VALUE replaced by:
-                STORE_FAST retval
-                <call exit hook(retval, start_ns, entry_ctx)>
-                POP_TOP
+                DUP_TOP                       [retval, retval]
+                LOAD_CONST exit_hook
+                ROT_TWO
+                CALL_FUNCTION 1
+                POP_TOP                       [retval]
                 POP_BLOCK
-                LOAD_FAST retval
                 RETURN_VALUE
             >
-            handler_label:
-                <call unwind hook(start_ns, entry_ctx)>
-                POP_TOP
-                RERAISE 0
+            handler_label:                    [.., tb, value, type] (pushed by the runtime)
+                DUP_TOP_TWO; POP_TOP          [.., tb, value, type, value]
+                LOAD_CONST unwind_hook; ROT_TWO; CALL_FUNCTION 1; POP_TOP
+                RERAISE 1
         """
         if sys.version_info >= (3, 11):
             return self._create_code_with_function_wrap_311(code, function_key)
@@ -1101,17 +1132,6 @@ class BytecodeInjectionEngine(InstrumentationEngine):
 
         try:
             bc = Bytecode.from_code(code)
-
-            # Allocate three uniquely-named local slots. Pre-init them to None
-            # (right after the SETUP_FINALLY arm point) so the unwind hook can
-            # LOAD_FAST them even if the entry hook itself raised.
-            taken: Set[str] = set()
-            start_ns_slot = self._unique_local_name(code, "_di_start_ns", taken)
-            taken.add(start_ns_slot)
-            entry_ctx_slot = self._unique_local_name(code, "_di_entry_ctx", taken)
-            taken.add(entry_ctx_slot)
-            retval_slot = self._unique_local_name(code, "_di_retval", taken)
-            taken.add(retval_slot)
 
             # GEN_START must stay first on a 3.10 generator/coroutine; splice after it.
             preamble_end = 0
@@ -1122,247 +1142,152 @@ class BytecodeInjectionEngine(InstrumentationEngine):
                     break
 
             handler_label = Label()
-            prologue = self._build_function_prologue_310(function_key, start_ns_slot, entry_ctx_slot, retval_slot)
-            prologue.append(Instr("SETUP_FINALLY", handler_label))
-            prologue.extend(self._build_function_entry_call_310(function_key, start_ns_slot, entry_ctx_slot))
-
-            new_instructions = list(bc[:preamble_end]) + list(prologue)
+            new_instructions = list(bc[:preamble_end])
+            new_instructions.append(Instr("SETUP_FINALLY", handler_label))
+            new_instructions.extend(self._build_function_entry_call_310(function_key))
             for instr in bc[preamble_end:]:
-                if hasattr(instr, "name") and instr.name == "RETURN_VALUE":
-                    new_instructions.extend(
-                        self._build_function_exit_call_310(function_key, start_ns_slot, entry_ctx_slot, retval_slot)
-                    )
+                if isinstance(instr, Instr) and instr.name == "RETURN_VALUE":
+                    new_instructions.extend(self._build_function_exit_call_310())
                 else:
                     new_instructions.append(instr)
 
             # Append unwind handler at end.
             new_instructions.append(handler_label)
-            new_instructions.extend(self._build_function_unwind_call_310(function_key, start_ns_slot, entry_ctx_slot))
+            new_instructions.extend(self._build_function_unwind_call_310())
 
             new_bc = bc.copy()
             new_bc.clear()
             new_bc.extend(new_instructions)
-            return new_bc.to_code(), (start_ns_slot, entry_ctx_slot, retval_slot)
+            new_code = new_bc.to_code()
+            if new_code.co_varnames != code.co_varnames or new_code.co_nlocals != code.co_nlocals:
+                logger.debug("Function-level rewrite of %s changed the locals layout; refusing", code.co_name)
+                return None
+            return new_code
 
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.error("Error wrapping function %s with function-level hooks: %s", code.co_name, exc, exc_info=True)
             return None
 
-    # Bytecode template helpers, paired by event family. Each family has a
-    # 3.10 builder (uses LOAD_GLOBAL with a string arg + CALL_FUNCTION;
-    # SETUP_FINALLY-based exception path) and a 3.11 builder (uses
-    # LOAD_GLOBAL with a (push_null, name) tuple arg + PRECALL/CALL pair;
-    # PEP 657 exception_table-based exception path).
+    # Bytecode template helpers, paired by event family. 3.10 builders use
+    # CALL_FUNCTION and a SETUP_FINALLY-based exception path; 3.11 builders use
+    # PUSH_NULL + PRECALL/CALL and a PEP 657 exception_table-based exception path.
 
-    # ---- prologue: pre-init the three injected slots to None so the unwind
-    # hook's LOAD_FAST is safe even if the entry hook crashes before storing.
+    # ---- entry call: entry_hook(function_key); result discarded.
 
-    @staticmethod
-    def _build_function_prologue_310(
-        function_key: str,
-        start_ns_slot: str,
-        entry_ctx_slot: str,
-        retval_slot: str,
-    ) -> list:
-        """function_key is unused but accepted for symmetry with the other builders."""
-        del function_key
+    def _build_function_entry_call_310(self, function_key: str) -> list:
         return [
-            Instr("LOAD_CONST", None),
-            Instr("STORE_FAST", start_ns_slot),
-            Instr("LOAD_CONST", None),
-            Instr("STORE_FAST", entry_ctx_slot),
-            Instr("LOAD_CONST", None),
-            Instr("STORE_FAST", retval_slot),
-        ]
-
-    @staticmethod
-    def _build_function_prologue_311(start_ns_slot: str, entry_ctx_slot: str, retval_slot: str) -> list:
-        return [
-            Instr("LOAD_CONST", None),
-            Instr("STORE_FAST", start_ns_slot),
-            Instr("LOAD_CONST", None),
-            Instr("STORE_FAST", entry_ctx_slot),
-            Instr("LOAD_CONST", None),
-            Instr("STORE_FAST", retval_slot),
-        ]
-
-    # ---- entry call: tup = handler(function_key, "entry", locals());
-    # start_ns, entry_ctx = tup.
-
-    @staticmethod
-    def _build_function_entry_call_310(function_key: str, start_ns_slot: str, entry_ctx_slot: str) -> list:
-        return [
-            Instr("LOAD_GLOBAL", _FUNCTION_HANDLER_NAME),
+            Instr("LOAD_CONST", self._function_entry_hook),
             Instr("LOAD_CONST", function_key),
-            Instr("LOAD_CONST", "entry"),
-            Instr("LOAD_GLOBAL", _LOCALS_NAME),
-            Instr("CALL_FUNCTION", 0),
-            Instr("CALL_FUNCTION", 3),
-            Instr("UNPACK_SEQUENCE", 2),
-            Instr("STORE_FAST", start_ns_slot),
-            Instr("STORE_FAST", entry_ctx_slot),
+            Instr("CALL_FUNCTION", 1),
+            Instr("POP_TOP"),
         ]
 
-    @staticmethod
-    def _build_function_entry_call_311(function_key: str, start_ns_slot: str, entry_ctx_slot: str) -> list:
-        """LOAD_GLOBAL takes a TUPLE oparg (push_null: bool, name: str); the
-        True flag pushes NULL implicitly so no separate PUSH_NULL is needed
-        for the locals() builtin call."""
+    def _build_function_entry_call_311(self, function_key: str) -> list:
         return [
             Instr("PUSH_NULL"),
-            Instr("LOAD_GLOBAL", (False, _FUNCTION_HANDLER_NAME)),
+            Instr("LOAD_CONST", self._function_entry_hook),
             Instr("LOAD_CONST", function_key),
-            Instr("LOAD_CONST", "entry"),
-            Instr("LOAD_GLOBAL", (True, _LOCALS_NAME)),
-            Instr("PRECALL", 0),
-            Instr("CALL", 0),
-            Instr("PRECALL", 3),
-            Instr("CALL", 3),
-            Instr("UNPACK_SEQUENCE", 2),
-            Instr("STORE_FAST", start_ns_slot),
-            Instr("STORE_FAST", entry_ctx_slot),
+            Instr("PRECALL", 1),
+            Instr("CALL", 1),
+            Instr("POP_TOP"),
         ]
 
-    # ---- exit call: replace RETURN_VALUE with store retval, call exit hook,
-    # reload retval, RETURN_VALUE.
+    # ---- exit call: replaces RETURN_VALUE; exit_hook(retval) with retval kept on
+    # the value stack, then RETURN_VALUE.
 
-    @staticmethod
-    def _build_function_exit_call_310(
-        function_key: str,
-        start_ns_slot: str,
-        entry_ctx_slot: str,
-        retval_slot: str,
-    ) -> list:
+    def _build_function_exit_call_310(self) -> list:
         """POP_BLOCK must come BEFORE the final RETURN_VALUE so the
         SETUP_FINALLY block is unwound on the normal path."""
         return [
-            Instr("STORE_FAST", retval_slot),
-            Instr("LOAD_GLOBAL", _FUNCTION_HANDLER_NAME),
-            Instr("LOAD_CONST", function_key),
-            Instr("LOAD_CONST", "exit"),
-            Instr("LOAD_FAST", retval_slot),
-            Instr("LOAD_FAST", start_ns_slot),
-            Instr("LOAD_FAST", entry_ctx_slot),
-            Instr("CALL_FUNCTION", 5),
-            Instr("POP_TOP"),
+            Instr("DUP_TOP"),  # [retval, retval]
+            Instr("LOAD_CONST", self._function_exit_hook),  # [retval, retval, hook]
+            Instr("ROT_TWO"),  # [retval, hook, retval]
+            Instr("CALL_FUNCTION", 1),  # [retval, None]
+            Instr("POP_TOP"),  # [retval]
             Instr("POP_BLOCK"),
-            Instr("LOAD_FAST", retval_slot),
             Instr("RETURN_VALUE"),
         ]
 
-    @staticmethod
-    def _build_function_exit_call_311(
-        function_key: str,
-        start_ns_slot: str,
-        entry_ctx_slot: str,
-        retval_slot: str,
-    ) -> list:
+    def _build_function_exit_call_311(self) -> list:
         """No POP_BLOCK on 3.11 — protected regions live in co_exceptiontable,
         not on a runtime block stack."""
         return [
-            Instr("STORE_FAST", retval_slot),
-            Instr("PUSH_NULL"),
-            Instr("LOAD_GLOBAL", (False, _FUNCTION_HANDLER_NAME)),
-            Instr("LOAD_CONST", function_key),
-            Instr("LOAD_CONST", "exit"),
-            Instr("LOAD_FAST", retval_slot),
-            Instr("LOAD_FAST", start_ns_slot),
-            Instr("LOAD_FAST", entry_ctx_slot),
-            Instr("PRECALL", 5),
-            Instr("CALL", 5),
-            Instr("POP_TOP"),
-            Instr("LOAD_FAST", retval_slot),
+            Instr("PUSH_NULL"),  # [retval, NULL]
+            Instr("LOAD_CONST", self._function_exit_hook),  # [retval, NULL, hook]
+            Instr("COPY", 3),  # [retval, NULL, hook, retval]
+            Instr("PRECALL", 1),
+            Instr("CALL", 1),  # [retval, None]
+            Instr("POP_TOP"),  # [retval]
             Instr("RETURN_VALUE"),
         ]
 
-    # ---- unwind call: handler body — call unwind hook then re-raise.
+    # ---- unwind call: handler body — unwind_hook(exc) then re-raise.
 
-    @staticmethod
-    def _build_function_unwind_call_310(function_key: str, start_ns_slot: str, entry_ctx_slot: str) -> list:
-        """SETUP_FINALLY handler body: call unwind hook then RERAISE.
+    def _build_function_unwind_call_310(self) -> list:
+        """SETUP_FINALLY handler body.
 
-        3.10: RERAISE takes oparg 0 (re-raise top exception, no f_lasti restore).
-        """
+        On entry the runtime has pushed the previous exception triple and the new
+        one: [..., prev_tb, prev_value, prev_type, tb, value, type]. The value is
+        passed to the hook; RERAISE then pops the new triple and re-raises it, and
+        unwinding the EXCEPT_HANDLER block restores the previous exception state.
+        RERAISE 1 restores f_lasti to the instruction that raised, exactly like the
+        compiler-generated ``finally`` re-raise, so f_lineno stays correct."""
         return [
-            Instr("LOAD_GLOBAL", _FUNCTION_HANDLER_NAME),
-            Instr("LOAD_CONST", function_key),
-            Instr("LOAD_CONST", "unwind"),
-            Instr("LOAD_FAST", start_ns_slot),
-            Instr("LOAD_FAST", entry_ctx_slot),
-            Instr("CALL_FUNCTION", 4),
-            Instr("POP_TOP"),
-            Instr("RERAISE", 0),
+            Instr("DUP_TOP_TWO"),  # [.., tb, value, type, value, type]
+            Instr("POP_TOP"),  # [.., tb, value, type, value]
+            Instr("LOAD_CONST", self._function_unwind_hook),
+            Instr("ROT_TWO"),  # [.., tb, value, type, hook, value]
+            Instr("CALL_FUNCTION", 1),
+            Instr("POP_TOP"),  # [.., tb, value, type]
+            Instr("RERAISE", 1),
         ]
 
-    @staticmethod
-    def _build_function_unwind_call_311(function_key: str, start_ns_slot: str, entry_ctx_slot: str) -> list:
+    def _build_function_unwind_call_311(self) -> list:
         """Shared except-label foot for the N adjacent outer protected regions.
 
         With push_lasti=True the handler is entered with stack [..., lasti, exc].
-        We must:
-          1. PUSH_EXC_INFO so the hook's sys.exc_info() call sees the live
-             exception (without this, sys.exc_info() returns the prior frame's
-             exception state and the captured throwable comes back None).
-             Stack after: [..., lasti, prev_exc, exc].
-          2. Call our unwind hook on top of that state (POP_TOP the result).
-          3. RERAISE 0 — pops exc from TOS and reraises. Frame unwinds and the
-             runtime cleans up remaining stack items (prev_exc, lasti).
-
-        We don't preserve lasti for f_lasti restoration — the exception object
-        already carries its own traceback chain, which is what the hook reads."""
+        The exception is passed to the hook as an argument; PUSH_EXC_INFO is NOT
+        used, so the thread's handled-exception state (sys.exc_info()) is never
+        changed and no POP_EXCEPT is needed. RERAISE 1 pops exc, then pops lasti and
+        restores f_lasti from it, so the frame's line number and the traceback stay
+        exactly as if the exception had propagated without the wrap."""
         return [
-            Instr("PUSH_EXC_INFO"),  # [..., lasti, prev_exc, exc]; sys.exc_info -> exc
-            Instr("PUSH_NULL"),
-            Instr("LOAD_GLOBAL", (False, _FUNCTION_HANDLER_NAME)),
-            Instr("LOAD_CONST", function_key),
-            Instr("LOAD_CONST", "unwind"),
-            Instr("LOAD_FAST", start_ns_slot),
-            Instr("LOAD_FAST", entry_ctx_slot),
-            Instr("PRECALL", 4),
-            Instr("CALL", 4),
-            Instr("POP_TOP"),  # discard hook return -> [..., lasti, prev_exc, exc]
-            Instr("RERAISE", 0),  # pop exc, reraise; runtime unwinds remaining stack
+            Instr("PUSH_NULL"),  # [..., lasti, exc, NULL]
+            Instr("LOAD_CONST", self._function_unwind_hook),  # [..., lasti, exc, NULL, hook]
+            Instr("COPY", 3),  # [..., lasti, exc, NULL, hook, exc]
+            Instr("PRECALL", 1),
+            Instr("CALL", 1),  # [..., lasti, exc, None]
+            Instr("POP_TOP"),  # [..., lasti, exc]
+            Instr("RERAISE", 1),
         ]
 
-    def _create_code_with_function_wrap_311(  # pylint: disable=too-many-locals,too-many-statements
+    def _create_code_with_function_wrap_311(  # pylint: disable=too-many-locals
         self,
         code: CodeType,
         function_key: str,
-    ) -> Optional[tuple]:
+    ) -> Optional[CodeType]:
         """3.11 function-level rewrite via PEP 657 exception_table.
 
         Algorithm:
-          1. Allocate three unique local slots (start_ns, entry_ctx, retval).
-          2. Insert prologue + entry-call AFTER the preamble (RESUME 0 plus any
-             COPY_FREE_VARS / MAKE_CELL) so closures and free-vars are set up
-             before our entry hook fires.
-          3. Open an outer TryBegin(handler_label, push_lasti=True).
-          4. Splice-walk the user instruction stream: on every user TryBegin
+          1. Keep the preamble (RESUME 0 plus any COPY_FREE_VARS / MAKE_CELL /
+             RETURN_GENERATOR) first so closures and free-vars are set up before
+             our entry hook fires.
+          2. Open an outer TryBegin(handler_label, push_lasti=True) and emit the
+             entry call inside it.
+          3. Splice-walk the user instruction stream: on every user TryBegin
              close our outer region with TryEnd before it; on the matching
              user TryEnd reopen with a fresh TryBegin after it. This produces
              N adjacent (never nested) outer regions all targeting one shared
              handler label.
-          5. Replace each user RETURN_VALUE with the exit-call sequence
-             (store retval, call exit hook, reload retval, RETURN_VALUE).
-          6. Close the final outer region with TryEnd, append the handler
-             label, and emit the unwind foot (POP_TOP lasti, call unwind hook,
-             RERAISE 1).
-          7. Build via Bytecode.to_code(compute_exception_stack_depths=True).
+          4. Replace each user RETURN_VALUE with the exit-call sequence.
+          5. Close the final outer region with TryEnd, append the handler
+             label, and emit the unwind foot (call unwind hook, RERAISE 1).
+          6. Build via Bytecode.to_code(compute_exception_stack_depths=True).
 
-        Returns (new_code, (start_ns_slot, entry_ctx_slot, retval_slot)) on
-        success, None on refusal/failure.
+        Returns the new code object on success, None on refusal/failure.
         """
         try:
             bc = Bytecode.from_code(code)
-
-            # Allocate three uniquely-named local slots, pre-inited to None.
-            taken: Set[str] = set()
-            start_ns_slot = self._unique_local_name(code, "_di_start_ns", taken)
-            taken.add(start_ns_slot)
-            entry_ctx_slot = self._unique_local_name(code, "_di_entry_ctx", taken)
-            taken.add(entry_ctx_slot)
-            retval_slot = self._unique_local_name(code, "_di_retval", taken)
-            taken.add(retval_slot)
 
             # Splice after the contiguous preamble run only (a generator/coroutine
             # has a second RESUME after each yield/await; stop at the first
@@ -1387,16 +1312,12 @@ class BytecodeInjectionEngine(InstrumentationEngine):
             # Copy preamble unchanged.
             new_instructions.extend(bc[:preamble_end])
 
-            # Prologue + entry call (must run after preamble, before outer
-            # protected region opens — entry-hook failure is logged by the
-            # handler itself; pre-inited None slots keep the unwind path safe
-            # if the entry call itself raises after store).
-            new_instructions.extend(self._build_function_prologue_311(start_ns_slot, entry_ctx_slot, retval_slot))
-            new_instructions.extend(self._build_function_entry_call_311(function_key, start_ns_slot, entry_ctx_slot))
-
-            # Open outer protected region.
+            # Open outer protected region, then the entry call (inside it, so an
+            # entry recorded just before an asynchronous exception is still popped
+            # by the unwind hook).
             current_outer_begin = TryBegin(handler_label, push_lasti=True)
             new_instructions.append(current_outer_begin)
+            new_instructions.extend(self._build_function_entry_call_311(function_key))
 
             # Splice-walk body: maintain "outer is open" invariant by closing
             # our outer region before each user TryBegin and reopening after
@@ -1416,9 +1337,7 @@ class BytecodeInjectionEngine(InstrumentationEngine):
                     current_outer_begin = TryBegin(handler_label, push_lasti=True)
                     new_instructions.append(current_outer_begin)
                 elif isinstance(instr, Instr) and instr.name == "RETURN_VALUE":
-                    new_instructions.extend(
-                        self._build_function_exit_call_311(function_key, start_ns_slot, entry_ctx_slot, retval_slot)
-                    )
+                    new_instructions.extend(self._build_function_exit_call_311())
                 else:
                     new_instructions.append(instr)
 
@@ -1427,15 +1346,16 @@ class BytecodeInjectionEngine(InstrumentationEngine):
 
             # Handler label + foot.
             new_instructions.append(handler_label)
-            new_instructions.extend(self._build_function_unwind_call_311(function_key, start_ns_slot, entry_ctx_slot))
+            new_instructions.extend(self._build_function_unwind_call_311())
 
             new_bc = bc.copy()
             new_bc.clear()
             new_bc.extend(new_instructions)
-            return (
-                new_bc.to_code(compute_exception_stack_depths=True),
-                (start_ns_slot, entry_ctx_slot, retval_slot),
-            )
+            new_code = new_bc.to_code(compute_exception_stack_depths=True)
+            if new_code.co_varnames != code.co_varnames or new_code.co_nlocals != code.co_nlocals:
+                logger.debug("Function-level rewrite of %s changed the locals layout; refusing", code.co_name)
+                return None
+            return new_code
 
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.debug(
@@ -1472,10 +1392,9 @@ class BytecodeInjectionEngine(InstrumentationEngine):
                             # Restore original code (same logic as disable_breakpoints_for_function)
                             state.function_ref.__code__ = state.original_code
 
-                            # Clean up injected globals
+                            # Clean up injected globals (line-level breakpoints only)
                             state.function_ref.__globals__.pop(_HANDLER_NAME, None)
                             state.function_ref.__globals__.pop(_LOCALS_NAME, None)
-                            state.function_ref.__globals__.pop(_FUNCTION_HANDLER_NAME, None)
 
                             restored_count += 1
                             logger.debug("Restored function %s", state.original_code.co_name)
@@ -1491,6 +1410,7 @@ class BytecodeInjectionEngine(InstrumentationEngine):
                 self._location_hashes.clear()
                 self._capture_configs.clear()
                 self._instrumentation_types.clear()
+                self._invocations.clear()
 
                 logger.debug(
                     "BytecodeInjectionEngine cleaned up: %d functions restored, %d failed", restored_count, failed_count

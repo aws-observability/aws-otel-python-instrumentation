@@ -1,5 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
+# pylint: disable=too-many-lines
 
 # pylint: disable=no-member
 # Disabling no-member from linter as sys.monitoring is only available in Python 3.12+
@@ -11,8 +12,8 @@ import sys
 import threading
 import time
 import traceback
-from types import CodeType, FunctionType
-from typing import Any, Dict, Optional, Set
+from types import CodeType, FrameType, FunctionType
+from typing import Any, Dict, Optional, Set, Tuple
 
 from amazon.opentelemetry.distro.debugger._data_models import (
     DEFAULT_MAX_COLLECTION_WIDTH,
@@ -36,6 +37,12 @@ from amazon.opentelemetry.distro.debugger._snapshot_models import (
 from amazon.opentelemetry.distro.debugger._snapshot_serializer import SnapshotSerializer
 from amazon.opentelemetry.distro.debugger._stack_utils import capture_stack_frames
 from amazon.opentelemetry.distro.debugger.instrumentation_engine._instrumentation_engine import InstrumentationEngine
+from amazon.opentelemetry.distro.debugger.instrumentation_engine._invocation_state import (
+    InvocationState,
+    InvocationStateStore,
+    read_arguments,
+)
+from amazon.opentelemetry.distro.debugger.instrumentation_engine._undecorate import resolve_function_level_target
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.semconv._incubating.attributes.deployment_attributes import DEPLOYMENT_ENVIRONMENT_NAME
@@ -48,8 +55,13 @@ _TOOL_NAME = "AwsLiveDebugger"
 # Generator/coroutine teardown (close/GC, task cancel) — not reported as a throwable.
 _LIFECYCLE_TEARDOWN_EXCEPTIONS = (GeneratorExit, asyncio.CancelledError)
 
+# How far up the stack to look for the instrumented frame inside a callback. The
+# callback is invoked directly by the interpreter, so the instrumented frame is the
+# callback's immediate caller; this only covers our own helper frames on top of it.
+_MAX_FRAME_SEARCH_DEPTH = 5
 
-class SysMonitoringEngine(InstrumentationEngine):
+
+class SysMonitoringEngine(InstrumentationEngine):  # pylint: disable=too-many-instance-attributes
     """
     Production-ready sys.monitoring engine for line-level debugging.
 
@@ -69,6 +81,7 @@ class SysMonitoringEngine(InstrumentationEngine):
 
         # Line-specific breakpoint tracking
         # Maps code object ID to set of line numbers with breakpoints
+        # (line 0 = function-level instrumentation armed on that code).
         self._breakpoints: Dict[int, Set[int]] = {}
         # Maps code object ID to function_key for constructing breakpoint_key
         self._function_keys: Dict[int, str] = {}
@@ -80,14 +93,18 @@ class SysMonitoringEngine(InstrumentationEngine):
         # instrumentation can be either; line-level (line>0) is always
         # BREAKPOINT and bypasses this dict.
         self._instrumentation_types: Dict[tuple, str] = {}
+        # Maps id(symbol the manager passed at enable) -> (that symbol, resolved code)
+        # so disable disarms exactly the code object that enable armed, even when the
+        # manager hands back a decorator wrapper.
+        self._function_level_targets: Dict[int, Tuple[Any, CodeType]] = {}
         # Callback for hit count tracking
         self._hit_count_callback = None
-        # Per-thread LIFO stack of (code_id, start_ns) tuples. PY_START
-        # pushes; PY_RETURN / PY_UNWIND pops. Frame-scoped so recursion on
-        # the same thread does not clobber outer-frame stamps. Lives on
-        # threading.local() so a thread's stack vanishes when the thread
-        # dies (no cross-thread cleanup needed).
-        self._call_start_stack = threading.local()
+        # Per-invocation function-level state (start time, entry arguments), keyed by
+        # id() of the executing frame (no reference to the frame or its locals is held):
+        # correct for recursion, for coroutines interleaving on one thread, and for
+        # generators finished on another thread. Bounded; entries owned by a code object
+        # are discarded when it is disarmed. See _invocation_state.
+        self._invocations = InvocationStateStore()
         # Re-entrancy guard for our own snapshot-building code. If the
         # serializer runs a user __repr__ that calls back into another
         # instrumented function, this short-circuits the inner call.
@@ -132,10 +149,11 @@ class SysMonitoringEngine(InstrumentationEngine):
 
             # Register function-entry callbacks (PROBE / function-level BREAKPOINT).
             # PY_START / PY_RETURN are armed per-code-object via set_local_events
-            # in enable_function_level_instrumentation. PY_UNWIND must be set GLOBALLY (it isn't
-            # local-event-capable on 3.12-3.14, see CPython gh-142186); the
-            # _function_unwind_event_handler filters by code via the existing _function_keys
-            # dict so the cost on uninstrumented frames is one dict lookup.
+            # in enable_function_level_instrumentation. PY_UNWIND can only be set
+            # GLOBALLY (it isn't local-event-capable on 3.12-3.14, see CPython
+            # gh-142186), so it is armed only while at least one function-level
+            # instrumentation exists (see _update_global_events_locked): with no
+            # function-level probes, exception unwinding pays no callback cost.
             sys.monitoring.register_callback(
                 self.tool_id, sys.monitoring.events.PY_START, self._function_start_event_handler
             )
@@ -145,7 +163,12 @@ class SysMonitoringEngine(InstrumentationEngine):
             sys.monitoring.register_callback(
                 self.tool_id, sys.monitoring.events.PY_UNWIND, self._function_unwind_event_handler
             )
-            sys.monitoring.set_events(self.tool_id, sys.monitoring.events.PY_UNWIND)
+            # Start with no global events. A registration inherited across fork may
+            # still have the parent's global PY_UNWIND set; this engine has no
+            # function-level instrumentation yet.
+            sys.monitoring.set_events(
+                self.tool_id, sys.monitoring.get_events(self.tool_id) & ~sys.monitoring.events.PY_UNWIND
+            )
 
             self._initialized = True
             self._hit_count_callback = hit_count_callback
@@ -157,12 +180,27 @@ class SysMonitoringEngine(InstrumentationEngine):
 
     # Function-entry instrumentation (PROBE / function-level BREAKPOINT).
     # Arms PY_START / PY_RETURN per-code-object via set_local_events; the
-    # global PY_UNWIND from initialize() covers the exception path. Per-call
-    # event dispatch goes through _function_start_event_handler / _function_return_event_handler /
-    # _function_unwind_event_handler, which look up config in the existing _function_keys
-    # / _capture_configs / _location_hashes / _instrumentation_types dicts
-    # using (code_id, 0) — line=0 marks function-level (matches manager's
+    # global PY_UNWIND (armed while any function-level instrumentation exists)
+    # covers the exception path. Per-call event dispatch goes through
+    # _function_start_event_handler / _function_return_event_handler /
+    # _function_unwind_event_handler, which look up config in the existing
+    # _function_keys / _capture_configs / _location_hashes / _instrumentation_types
+    # dicts using (code_id, 0) — line=0 marks function-level (matches manager's
     # bp_set.breakpoints[0] convention).
+
+    def _is_function_level_armed(self, code_id: int) -> bool:
+        return code_id in self._function_keys and 0 in self._breakpoints.get(code_id, ())
+
+    def _update_global_events_locked(self) -> None:
+        """Arm global PY_UNWIND iff at least one function-level instrumentation is armed.
+
+        Preserves any other global events of this tool. Caller holds self._lock."""
+        armed = any(0 in lines for lines in self._breakpoints.values())
+        unwind = sys.monitoring.events.PY_UNWIND
+        current = sys.monitoring.get_events(self.tool_id)
+        wanted = (current | unwind) if armed else (current & ~unwind)
+        if wanted != current:
+            sys.monitoring.set_events(self.tool_id, wanted)
 
     def enable_function_level_instrumentation(  # pylint: disable=too-many-arguments
         self,
@@ -178,152 +216,241 @@ class SysMonitoringEngine(InstrumentationEngine):
         """
         Arm function-entry instrumentation on a code object.
 
-        Tells sys.monitoring to fire PY_START / PY_RETURN events on this
-        specific code object, and stashes the customer's config in the
-        engine's per-(code_id, 0) state so handlers can build a snapshot
-        when those events fire.
+        Resolves ``func`` past decorator wrappers to the real user function (a
+        decorator wrapper's code object is shared by every function using that
+        decorator, so it must never be armed), stashes the customer's config in the
+        engine's per-(code_id, 0) state, and only then tells sys.monitoring to fire
+        PY_START / PY_RETURN on that code object, so a call racing with enable always
+        finds its config.
 
-        Returns True on success, False if the engine isn't initialized.
+        Returns True on success; False if the engine isn't initialized, or when the
+        real user function cannot be identified (the manager then falls back to the
+        setattr wrapper).
         """
-        del func, module_name, qualified_name  # commit 4 wires undecorate
         if not self._initialized:
             logger.warning("SysMonitoringEngine not initialized, cannot enable function-level instrumentation")
             return False
         try:
-            code_id = id(code)
+            resolved = resolve_function_level_target(func, qualified_name, module_name)
+            if resolved is None:
+                logger.debug("Function-level target for %s could not be resolved; refusing engine arm", function_key)
+                return False
+            target_code = resolved.__code__
+            code_id = id(target_code)
             with self._lock:
-                # Combine PY_START | PY_RETURN with whatever LINE events may
-                # already be armed for this code (line BPs and function-level
-                # PROBE can coexist on the same function).
-                existing = sys.monitoring.get_local_events(self.tool_id, code)
-                sys.monitoring.set_local_events(
-                    self.tool_id,
-                    code,
-                    existing | sys.monitoring.events.PY_START | sys.monitoring.events.PY_RETURN,
-                )
+                # State first: a call that lands right after set_local_events must
+                # find the config (otherwise it would be dropped).
                 self._function_keys[code_id] = function_key
                 if code_id not in self._breakpoints:
                     self._breakpoints[code_id] = set()
                 self._breakpoints[code_id].add(0)
                 if capture_config is not None:
                     self._capture_configs[(code_id, 0)] = capture_config
+                else:
+                    self._capture_configs.pop((code_id, 0), None)
                 if location_hash:
                     self._location_hashes[(code_id, 0)] = location_hash
+                else:
+                    self._location_hashes.pop((code_id, 0), None)
                 self._instrumentation_types[(code_id, 0)] = instrumentation_type or "PROBE"
+                self._function_level_targets[id(func)] = (func, target_code)
+
+                try:
+                    # Combine PY_START | PY_RETURN with whatever LINE events may
+                    # already be armed for this code (line BPs and function-level
+                    # PROBE can coexist on the same function).
+                    existing = sys.monitoring.get_local_events(self.tool_id, target_code)
+                    sys.monitoring.set_local_events(
+                        self.tool_id,
+                        target_code,
+                        existing | sys.monitoring.events.PY_START | sys.monitoring.events.PY_RETURN,
+                    )
+                    self._update_global_events_locked()
+                except Exception:
+                    self._drop_function_level_locked(code_id)
+                    self._function_level_targets.pop(id(func), None)
+                    raise
                 logger.debug("Enabled function-level instrumentation for %s", function_key)
             return True
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.error("Failed to enable function-level instrumentation for %s: %s", function_key, exc, exc_info=True)
             return False
 
+    def _drop_function_level_locked(self, code_id: int) -> None:
+        """Forget function-level state for ``code_id`` (keeps line-level state)."""
+        self._capture_configs.pop((code_id, 0), None)
+        self._location_hashes.pop((code_id, 0), None)
+        self._instrumentation_types.pop((code_id, 0), None)
+        line_set = self._breakpoints.get(code_id)
+        if line_set is not None:
+            line_set.discard(0)
+            # If no line BPs remain either, drop the code-level entries.
+            if not line_set:
+                self._breakpoints.pop(code_id, None)
+                self._function_keys.pop(code_id, None)
+        # In-flight invocations of this code will never see PY_RETURN / PY_UNWIND
+        # for us again (events are cleared); drop what they recorded at PY_START.
+        self._invocations.discard_owner(code_id)
+
     def disable_function_level_instrumentation(self, code: CodeType, func: Optional[FunctionType] = None) -> None:
         """
         Disarm function-entry instrumentation on a code object.
 
-        Drops PY_START | PY_RETURN from this code's local-events mask
-        while preserving LINE if line BPs remain. Clears the engine's
-        per-(code_id, 0) state. PY_UNWIND stays globally armed in
-        initialize() — the unwind handler filters by code, so deleting
-        the entries here is sufficient to stop emitting unwind snapshots
-        for this function.
+        Disarms the same code object enable armed (resolved past decorators). Drops
+        PY_START | PY_RETURN from its local-events mask first (preserving LINE if line
+        BPs remain), then clears the engine's per-(code_id, 0) state and in-flight
+        invocation entries, and disarms the global PY_UNWIND when no function-level
+        instrumentation remains.
         """
-        del func  # not needed for sys.monitoring (events are bound to code)
         if not self._initialized:
             return
         try:
-            code_id = id(code)
             with self._lock:
-                # Drop PY_START | PY_RETURN; keep LINE (and anything else).
-                existing = sys.monitoring.get_local_events(self.tool_id, code)
-                remaining = existing & ~(sys.monitoring.events.PY_START | sys.monitoring.events.PY_RETURN)
+                target_code = code
+                if func is not None:
+                    mapped = self._function_level_targets.get(id(func))
+                    if mapped is not None and mapped[0] is func:
+                        target_code = mapped[1]
+                        del self._function_level_targets[id(func)]
+                code_id = id(target_code)
+                if not self._is_function_level_armed(code_id):
+                    return
+
+                # Events first, so no new callback starts while state is torn down.
                 try:
-                    sys.monitoring.set_local_events(self.tool_id, code, remaining)
+                    existing = sys.monitoring.get_local_events(self.tool_id, target_code)
+                    remaining = existing & ~(sys.monitoring.events.PY_START | sys.monitoring.events.PY_RETURN)
+                    sys.monitoring.set_local_events(self.tool_id, target_code, remaining)
                 except Exception as exc:  # pylint: disable=broad-exception-caught
                     logger.warning(
                         "Failed to clear PY_START/PY_RETURN for %s: %s",
-                        code.co_name,
+                        target_code.co_name,
                         exc,
                     )
 
-                # Clear function-level state at line=0.
-                self._capture_configs.pop((code_id, 0), None)
-                self._location_hashes.pop((code_id, 0), None)
-                self._instrumentation_types.pop((code_id, 0), None)
-                # No cross-thread stamp sweep needed: per-thread call stack
-                # entries that get orphaned by a disable will be popped on
-                # their thread's next PY_RETURN/PY_UNWIND or die with the
-                # thread.
-                line_set = self._breakpoints.get(code_id)
-                if line_set is not None:
-                    line_set.discard(0)
-                    # If no line BPs remain either, drop the code-level entries.
-                    if not line_set:
-                        self._breakpoints.pop(code_id, None)
-                        self._function_keys.pop(code_id, None)
-                logger.debug("Disabled function-level instrumentation for %s", code.co_name)
+                self._drop_function_level_locked(code_id)
+                self._update_global_events_locked()
+                logger.debug("Disabled function-level instrumentation for %s", target_code.co_name)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.error(
                 "Failed to disable function-level instrumentation for %s: %s", code.co_name, exc, exc_info=True
             )
 
-    def _get_call_stack(self) -> list:
-        """Return this thread's LIFO of (code_id, start_ns) tuples,
-        creating it on first access."""
-        stack = getattr(self._call_start_stack, "frames", None)
-        if stack is None:
-            stack = []
-            self._call_start_stack.frames = stack
-        return stack
+    @staticmethod
+    def _instrumented_frame(code: CodeType) -> Optional[FrameType]:
+        """The frame executing ``code``, as seen from inside a sys.monitoring callback.
 
-    def _pop_matching_start_ns(self, code_id: int) -> int:
-        """Pop and return the most recent start_ns whose code_id matches.
-        Tolerates skipped events (e.g., disarmed mid-flight) by walking
-        down the stack until we find our frame or run out."""
-        stack = self._get_call_stack()
-        for idx in range(len(stack) - 1, -1, -1):
-            if stack[idx][0] == code_id:
-                return stack.pop(idx)[1]
-        return 0
+        Callbacks are invoked directly by the interpreter, so the instrumented frame
+        is the callback's caller; it is located by code identity, walking up from this
+        helper's caller (the innermost frame running ``code`` is the instrumented one).
+        """
+        frame = sys._getframe(1)  # pylint: disable=protected-access
+        for _ in range(_MAX_FRAME_SEARCH_DEPTH):
+            if frame is None:
+                return None
+            if frame.f_code is code:
+                return frame
+            frame = frame.f_back
+        return None
 
     def _function_start_event_handler(self, code: CodeType, instruction_offset: int):
-        """PY_START callback. Records call start_ns; no snapshot yet.
+        """PY_START callback: rate-limit check, start time, argument capture.
 
-        The snapshot is built on PY_RETURN / PY_UNWIND so it can include
-        the return value or exception.
+        Arguments are captured here, at entry, so a parameter reassigned in the body
+        is reported with the value it was called with. The snapshot itself is built
+        on PY_RETURN / PY_UNWIND so it can include the return value or exception.
+
+        Never returns sys.monitoring.DISABLE: that would permanently silence
+        PY_START for this code (e.g. for a call racing with enable). PY_START is a
+        local event, so it only fires for code we armed.
         """
         del instruction_offset
-        if getattr(self._reentrancy_guard, "active", False):
-            return None
-        code_id = id(code)
-        if code_id not in self._function_keys or 0 not in self._breakpoints.get(code_id, ()):
-            return sys.monitoring.DISABLE
+        frame = None
+        recorded = False
         try:
+            frame = self._instrumented_frame(code)
+            if frame is None:
+                return None
+            # Every path below either records a fresh entry for this frame or (finally)
+            # discards whatever is stored at its id, so a stale entry left by a dead frame
+            # at the same address can never be attributed to this invocation.
+            if getattr(self._reentrancy_guard, "active", False):
+                return None
+            code_id = id(code)
+            if not self._is_function_level_armed(code_id):
+                self._clear_stale_function_events(code)
+                return None
+            start_ns = time.time_ns()
             self._reentrancy_guard.active = True
-            self._get_call_stack().append((code_id, time.time_ns()))
+            try:
+                function_key = self._function_keys.get(code_id, code.co_name)
+                # Rate limit before doing any capture work.
+                if self._hit_count_callback and not self._hit_count_callback(f"{function_key}:0"):
+                    return None
+                entry_context = self._build_entry_context(code_id, frame)
+                self._invocations.record(frame, code_id, function_key, start_ns, entry_context)
+                recorded = True
+            finally:
+                self._reentrancy_guard.active = False
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.error("Error in PY_START handler for %s: %s", code.co_name, exc, exc_info=True)
         finally:
-            self._reentrancy_guard.active = False
+            if frame is not None and not recorded:
+                try:
+                    self._invocations.discard(frame)
+                except Exception:  # pylint: disable=broad-exception-caught
+                    pass
+            del frame
         return None
 
-    def _function_return_event_handler(self, code: CodeType, instruction_offset: int, retval: Any):
-        """PY_RETURN callback. Builds and emits a normal-return snapshot."""
-        del instruction_offset
-        code_id = id(code)
-        # Pop unconditionally so reentrancy short-circuit or disable-mid-flight
-        # cannot orphan the start_ns stamp written by PY_START.
-        start_ns = self._pop_matching_start_ns(code_id)
-        if getattr(self._reentrancy_guard, "active", False):
-            return None
-        if code_id not in self._function_keys or 0 not in self._breakpoints.get(code_id, ()):
-            return sys.monitoring.DISABLE
+    def _clear_stale_function_events(self, code: CodeType) -> None:
+        """Drop PY_START | PY_RETURN from a code object that is not armed by this engine.
+
+        Reached only when PY_START fires for code without function-level state (e.g.
+        events inherited across fork, or a disarm that failed to clear them). The check
+        is repeated under the engine lock, which enable holds while it registers state
+        and arms events, so this can never undo a concurrent enable. LINE is preserved.
+        """
         try:
+            with self._lock:
+                if self._is_function_level_armed(id(code)):
+                    return
+                existing = sys.monitoring.get_local_events(self.tool_id, code)
+                remaining = existing & ~(sys.monitoring.events.PY_START | sys.monitoring.events.PY_RETURN)
+                if remaining != existing:
+                    sys.monitoring.set_local_events(self.tool_id, code, remaining)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.debug("Failed to clear stale function-level events for %s: %s", code.co_name, exc)
+
+    def _pop_invocation(self, code: CodeType) -> Optional[InvocationState]:
+        frame = self._instrumented_frame(code)
+        if frame is None:
+            return None
+        try:
+            return self._invocations.pop(frame)
+        finally:
+            del frame
+
+    def _function_return_event_handler(self, code: CodeType, instruction_offset: int, retval: Any):
+        """PY_RETURN callback. Builds and emits a normal-return snapshot.
+
+        Never returns sys.monitoring.DISABLE (see _function_start_event_handler)."""
+        del instruction_offset
+        try:
+            # Pop unconditionally so a reentrancy short-circuit or a disable racing
+            # with this call cannot orphan the entry recorded at PY_START.
+            state = self._pop_invocation(code)
+            if state is None or getattr(self._reentrancy_guard, "active", False):
+                return None
+            if not self._is_function_level_armed(id(code)):
+                return None
             self._reentrancy_guard.active = True
-            self._handle_function_level_instrumentation(code, retval=retval, thrown=None, start_ns=start_ns)
+            try:
+                self._handle_function_level_instrumentation(code, retval=retval, thrown=None, state=state)
+            finally:
+                self._reentrancy_guard.active = False
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.error("Error in PY_RETURN handler for %s: %s", code.co_name, exc, exc_info=True)
-        finally:
-            self._reentrancy_guard.active = False
         return None
 
     def _function_unwind_event_handler(self, code: CodeType, instruction_offset: int, exception: BaseException):
@@ -336,73 +463,87 @@ class SysMonitoringEngine(InstrumentationEngine):
         ValueError); just return None for non-ours codes.
         """
         del instruction_offset
-        code_id = id(code)
-        # Cheap membership check FIRST so PY_UNWIND on uninstrumented code
-        # (which fires globally on every Python exception in the process)
-        # is one dict miss + return.
-        if code_id not in self._function_keys or 0 not in self._breakpoints.get(code_id, ()):
-            return
-        # Pop AFTER membership check so we don't disturb stacks of other
-        # threads' instrumented calls when uninstrumented code raises.
-        start_ns = self._pop_matching_start_ns(code_id)
-        if exception is not None and isinstance(exception, _LIFECYCLE_TEARDOWN_EXCEPTIONS):
-            return
-        if getattr(self._reentrancy_guard, "active", False):
-            return
         try:
+            # Cheap membership check FIRST so PY_UNWIND on uninstrumented code
+            # (which fires globally on every Python exception in the process
+            # while any function-level instrumentation is armed) is one dict miss.
+            if not self._is_function_level_armed(id(code)):
+                return
+            state = self._pop_invocation(code)
+            if state is None:
+                return
+            if exception is not None and isinstance(exception, _LIFECYCLE_TEARDOWN_EXCEPTIONS):
+                return
+            if getattr(self._reentrancy_guard, "active", False):
+                return
             self._reentrancy_guard.active = True
-            self._handle_function_level_instrumentation(code, retval=None, thrown=exception, start_ns=start_ns)
+            try:
+                self._handle_function_level_instrumentation(code, retval=None, thrown=exception, state=state)
+            finally:
+                self._reentrancy_guard.active = False
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.error("Error in PY_UNWIND handler for %s: %s", code.co_name, exc, exc_info=True)
-        finally:
-            self._reentrancy_guard.active = False
 
-    def _handle_function_level_instrumentation(  # pylint: disable=too-many-locals,too-many-statements
+    def _build_entry_context(self, code_id: int, frame: FrameType) -> Optional[CapturedContext]:
+        """Serialize the function's arguments at entry (PY_START).
+
+        Only parameters are considered (positional, keyword-only, *args, **kwargs);
+        other locals are never reported as arguments. ``capture_arguments``: None =
+        don't capture, [] = all, [names] = only those."""
+        capture_config = self._capture_configs.get((code_id, 0))
+        if not capture_config or capture_config.capture_arguments is None:
+            return CapturedContext(arguments=None)
+        arguments = {
+            k: v
+            for k, v in read_arguments(frame).items()
+            if not (
+                inspect.isfunction(v)
+                or inspect.ismodule(v)
+                or inspect.isclass(v)
+                or inspect.ismethod(v)
+                or inspect.isbuiltin(v)
+            )
+        }
+        wanted = capture_config.capture_arguments
+        if wanted:
+            arguments = {k: v for k, v in arguments.items() if k in wanted}
+        args_captured: Dict[str, Any] = {}
+        if arguments:
+            args_captured = self._make_serializer(capture_config).serialize_variables(arguments)
+        return CapturedContext(arguments=args_captured if args_captured else None)
+
+    @staticmethod
+    def _make_serializer(capture_config: Optional[CaptureConfig]) -> SnapshotSerializer:
+        return SnapshotSerializer(
+            max_fields=(capture_config.max_fields_per_object if capture_config else DEFAULT_MAX_FIELDS_PER_OBJECT),
+            max_string_length=capture_config.max_string_length if capture_config else DEFAULT_MAX_STRING_LENGTH,
+            max_depth=capture_config.max_object_depth if capture_config else 3,
+            max_collection_size=capture_config.max_collection_width if capture_config else 10,
+        )
+
+    def _handle_function_level_instrumentation(  # pylint: disable=too-many-locals
         self,
         code: CodeType,
         retval: Any,
         thrown: Optional[BaseException],
-        start_ns: int,
+        state: InvocationState,
     ) -> None:
         """Build and emit a snapshot for a function-level event.
 
         Called from PY_RETURN (thrown=None) and PY_UNWIND (retval=None,
         thrown=<exc>). Mutually exclusive: exactly one of retval / thrown
-        is meaningful per call.
+        is meaningful per call. The rate-limit decision and argument capture
+        happened at PY_START (``state``).
         """
         try:
             code_id = id(code)
-            function_key = self._function_keys.get(code_id, code.co_name)
-            breakpoint_key = f"{function_key}:0"
-
-            # Rate limit before doing any expensive work.
-            if self._hit_count_callback and not self._hit_count_callback(breakpoint_key):
-                return
+            function_key = self._function_keys.get(code_id, state.function_key)
 
             capture_config = self._capture_configs.get((code_id, 0))
             location_hash = self._location_hashes.get((code_id, 0))
             instrumentation_type = self._instrumentation_types.get((code_id, 0), "PROBE")
 
-            # Capture user locals from the calling user frame.
-            local_vars: Dict[str, Any] = {}
-            if capture_config and capture_config.capture_arguments is not None:
-                local_vars = self._get_local_vars(code)
-
-            serializer = SnapshotSerializer(
-                max_fields=(capture_config.max_fields_per_object if capture_config else DEFAULT_MAX_FIELDS_PER_OBJECT),
-                max_string_length=capture_config.max_string_length if capture_config else DEFAULT_MAX_STRING_LENGTH,
-                max_depth=capture_config.max_object_depth if capture_config else 3,
-                max_collection_size=capture_config.max_collection_width if capture_config else 10,
-            )
-
-            # Filter args by capture_arguments list (None = skip args, [] = all).
-            args_captured: Dict[str, Any] = {}
-            if capture_config and capture_config.capture_arguments is not None and local_vars:
-                wanted = capture_config.capture_arguments
-                filtered = local_vars if not wanted else {k: v for k, v in local_vars.items() if k in wanted}
-                args_captured = serializer.serialize_variables(filtered)
-
-            entry_context = CapturedContext(arguments=args_captured if args_captured else None)
+            entry_context = state.entry_context or CapturedContext(arguments=None)
 
             # Build return_context only when there is something to capture.
             return_context: Optional[CapturedContext] = None
@@ -411,7 +552,7 @@ class SysMonitoringEngine(InstrumentationEngine):
                 # can detect the exception even if capture_return is False.
                 return_context = CapturedContext(throwable=self._build_throwable(thrown))
             elif capture_config and capture_config.capture_return and retval is not None:
-                return_context = CapturedContext(return_value=serializer.serialize(retval))
+                return_context = CapturedContext(return_value=self._make_serializer(capture_config).serialize(retval))
 
             captures = Captures(entry=entry_context, return_context=return_context)
 
@@ -449,6 +590,7 @@ class SysMonitoringEngine(InstrumentationEngine):
             if capture_config and capture_config.capture_stack_trace:
                 stack = capture_stack_frames(capture_config.max_stack_frames)
 
+            start_ns = state.start_ns
             duration_ms = (time.time_ns() - start_ns) // 1_000_000 if start_ns else 0
 
             snapshot = Snapshot(
@@ -520,7 +662,8 @@ class SysMonitoringEngine(InstrumentationEngine):
         Enable multiple breakpoints for a function atomically.
 
         This enables LINE event monitoring for the code object and registers
-        all specified line numbers as breakpoints.
+        all specified line numbers as breakpoints. Function-level instrumentation
+        (PY_START / PY_RETURN) armed on the same code object is preserved.
 
         Args:
             code: Code object of the function
@@ -545,14 +688,22 @@ class SysMonitoringEngine(InstrumentationEngine):
                 if code_id not in self._breakpoints:
                     # Enable LINE monitoring before updating state — if set_local_events fails,
                     # _breakpoints remains unchanged and no partial state is left behind
-                    sys.monitoring.set_local_events(self.tool_id, code, sys.monitoring.events.LINE)
+                    existing = sys.monitoring.get_local_events(self.tool_id, code)
+                    sys.monitoring.set_local_events(self.tool_id, code, existing | sys.monitoring.events.LINE)
                     logger.debug("Enabled LINE monitoring for %s", function_key)
                     self._breakpoints[code_id] = set()
                 else:
                     # New lines may have been DISABLE'd during previous training.
                     # Reset LINE events for this code object to allow re-training.
-                    sys.monitoring.set_local_events(self.tool_id, code, sys.monitoring.events.NO_EVENTS)
-                    sys.monitoring.set_local_events(self.tool_id, code, sys.monitoring.events.LINE)
+                    # Keep PY_START | PY_RETURN armed throughout if function-level
+                    # instrumentation is armed on this code.
+                    function_events = (
+                        sys.monitoring.events.PY_START | sys.monitoring.events.PY_RETURN
+                        if 0 in self._breakpoints[code_id]
+                        else sys.monitoring.events.NO_EVENTS
+                    )
+                    sys.monitoring.set_local_events(self.tool_id, code, function_events)
+                    sys.monitoring.set_local_events(self.tool_id, code, function_events | sys.monitoring.events.LINE)
                     logger.debug("Reset LINE monitoring for %s to retrain with new breakpoints", function_key)
 
                 self._function_keys[code_id] = function_key
@@ -575,19 +726,23 @@ class SysMonitoringEngine(InstrumentationEngine):
         except Exception as exc:  # pylint: disable=broad-exception-caught
             # For the new-function path (if branch): set_local_events is called before state is
             # modified, so failure leaves _breakpoints unchanged.
-            # For the already-monitored path (else branch): if NO_EVENTS succeeds but LINE fails,
-            # existing breakpoints become dormant until the next reconfiguration cycle resets them.
+            # For the already-monitored path (else branch): if the first set succeeds but the
+            # second fails, existing breakpoints become dormant until the next reconfiguration
+            # cycle resets them.
             # This is acceptable because set_local_events practically never fails for valid inputs.
             logger.error("Failed to enable breakpoints for %s: %s", function_key, exc, exc_info=True)
 
     def disable_breakpoints_for_function(self, code: CodeType, func: FunctionType) -> None:
         """
-        Disable ALL breakpoints for a function and restore it to original state.
+        Disable ALL line-level breakpoints for a function.
 
-        This is an all-or-nothing operation that:
-        - Removes ALL active breakpoints for the function
+        This is an all-or-nothing operation for line-level breakpoints that:
+        - Removes ALL active line breakpoints for the function
         - Disables LINE event monitoring for the code object
-        - Cleans up all engine-specific state for this function
+        - Cleans up all line-level engine state for this function
+
+        Function-level instrumentation armed on the same code object (line 0) is
+        left armed; use disable_function_level_instrumentation to remove it.
 
         Args:
             code: Code object of the function
@@ -605,34 +760,39 @@ class SysMonitoringEngine(InstrumentationEngine):
                     logger.debug("No breakpoints found for %s", code.co_name)
                     return
 
+                keep_function_level = 0 in self._breakpoints[code_id]
+
                 # Disable LINE events first to stop the handler from firing during cleanup.
                 # If this fails, proceed with state cleanup anyway — the handler will find
                 # no breakpoints and return DISABLE.
                 try:
-                    sys.monitoring.set_local_events(self.tool_id, code, sys.monitoring.events.NO_EVENTS)
+                    sys.monitoring.set_local_events(
+                        self.tool_id,
+                        code,
+                        (
+                            sys.monitoring.events.PY_START | sys.monitoring.events.PY_RETURN
+                            if keep_function_level
+                            else sys.monitoring.events.NO_EVENTS
+                        ),
+                    )
                 except Exception as exc:  # pylint: disable=broad-exception-caught
                     logger.warning("Failed to disable LINE events for %s: %s", code.co_name, exc)
 
-                # Clean up all state for this function
-                line_numbers = self._breakpoints.pop(code_id, set())
-                function_key = self._function_keys.pop(code_id, None)
+                # Clean up line-level state for this function
+                line_numbers = {line for line in self._breakpoints.get(code_id, set()) if line != 0}
+                if keep_function_level:
+                    self._breakpoints[code_id] = {0}
+                    function_key = self._function_keys.get(code_id)
+                else:
+                    self._breakpoints.pop(code_id, None)
+                    function_key = self._function_keys.pop(code_id, None)
 
                 # Clean up location hashes and capture configs for all lines
-                # (line=0 is included if function-level was also armed).
                 for line_num in line_numbers:
                     self._location_hashes.pop((code_id, line_num), None)
                     self._capture_configs.pop((code_id, line_num), None)
 
-                # _instrumentation_types is keyed at (code_id, 0) only and is NOT
-                # iterated above; clear it explicitly in case function-level
-                # was armed on this code.
-                self._instrumentation_types.pop((code_id, 0), None)
-
-                # No cross-thread stamp sweep needed: per-thread call stack
-                # entries die with their thread or get popped on the thread's
-                # next PY_RETURN/PY_UNWIND.
-
-                logger.debug("Disabled all breakpoints for %s", function_key or code.co_name)
+                logger.debug("Disabled all line breakpoints for %s", function_key or code.co_name)
 
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.error(
@@ -890,9 +1050,8 @@ class SysMonitoringEngine(InstrumentationEngine):
                 self._location_hashes.clear()
                 self._capture_configs.clear()
                 self._instrumentation_types.clear()
-                # _call_start_stack is a threading.local — its per-thread
-                # state vanishes when each thread terminates. Nothing to
-                # clear from this thread.
+                self._function_level_targets.clear()
+                self._invocations.clear()
 
                 # Always try to unregister callback and free tool if we own it
                 if sys.monitoring.get_tool(self.tool_id) == _TOOL_NAME:

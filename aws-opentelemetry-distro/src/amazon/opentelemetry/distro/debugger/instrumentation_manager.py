@@ -463,10 +463,14 @@ class InstrumentationManager:
             # captures exception flow correctly without a Python-level wrapper.
             target_func, target_code = self._instrument_function_level(bp_set)
             if target_func is not None and target_code is not None:
+                # Engine path: the function was instrumented in place; nothing was
+                # setattr'd onto the module/class. Record that so removal/rollback
+                # only disarms via the engine and never re-assigns the attribute.
                 bp_set.original_function = target_func
                 bp_set.wrapped_function = target_func
                 bp_set.code_object = target_code
                 bp_set.is_instrumented = True
+                bp_set.engine_function_level = True
                 original_callable = target_func
             else:
                 # Line-only breakpoints (or engine refused): use the setattr
@@ -620,8 +624,11 @@ class InstrumentationManager:
                         exc_info=True,
                     )
 
-            # Restore original function
-            if bp_set.is_instrumented:
+            # Restore original function. Only the setattr-wrapper path replaced the
+            # module/class attribute; on the engine path the attribute was never
+            # touched, and re-assigning the raw function would strip a
+            # staticmethod/classmethod descriptor (or shadow an inherited method).
+            if bp_set.is_instrumented and not bp_set.engine_function_level:
                 success = self._wrapper.restore_function(
                     module_name=bp_set.module,
                     function_name=bp_set.function_name,
@@ -649,7 +656,11 @@ class InstrumentationManager:
             bp_set: Function breakpoint set to rollback
         """
         try:
-            if bp_set.is_instrumented and bp_set.original_function:
+            if bp_set.is_instrumented and bp_set.original_function and bp_set.engine_function_level:
+                # Engine path: disarm in place; never setattr (see _remove_function).
+                self._disarm_engine(bp_set)
+                logger.debug("Rollback (engine disarm) done for %s", bp_set.function_key)
+            elif bp_set.is_instrumented and bp_set.original_function:
                 success = self._wrapper.restore_function(
                     module_name=bp_set.module,
                     function_name=bp_set.function_name,
@@ -661,6 +672,25 @@ class InstrumentationManager:
                     logger.warning("Rollback failed for %s", bp_set.function_key)
         except Exception as exception:  # pylint: disable=broad-exception-caught
             logger.error("Rollback error for %s: %s", bp_set.function_key, exception, exc_info=True)
+
+    def _disarm_engine(self, bp_set: FunctionBreakpointSet) -> None:
+        """Disarm line-level and function-level engine instrumentation for bp_set.
+
+        CRITICAL: Never raises exceptions. Each disarm is isolated so a failure in one
+        does not prevent the other.
+        """
+        if not (self._engine and bp_set.code_object and bp_set.original_function):
+            return
+        original = bp_set.original_function
+        original_callable = original.__func__ if isinstance(original, (staticmethod, classmethod)) else original
+        try:
+            self._engine.disable_breakpoints_for_function(code=bp_set.code_object, func=original_callable)
+        except Exception as exception:  # pylint: disable=broad-exception-caught
+            logger.warning("Failed to disable line breakpoints for %s: %s", bp_set.function_key, exception)
+        try:
+            self._engine.disable_function_level_instrumentation(code=bp_set.code_object, func=original_callable)
+        except Exception as exception:  # pylint: disable=broad-exception-caught
+            logger.warning("Failed to disable function-level hook for %s: %s", bp_set.function_key, exception)
 
     def increment_hit_count(self, breakpoint_key: str) -> bool:
         """

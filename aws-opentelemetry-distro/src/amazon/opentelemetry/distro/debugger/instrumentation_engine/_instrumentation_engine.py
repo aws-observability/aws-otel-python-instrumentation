@@ -63,12 +63,26 @@ class InstrumentationEngine(ABC):
         location_hash: Optional[str] = None,
         instrumentation_type: Optional[str] = None,
     ) -> bool:
-        """Enable function-entry/exit instrumentation. Default no-op returns False."""
+        """Enable function-entry/exit instrumentation (PROBE / function-level BREAKPOINT).
+
+        Engines resolve ``func`` past decorator wrappers to the real user function and
+        instrument it in place; nothing is assigned onto the module or class. Line
+        breakpoints armed on the same function are preserved.
+
+        Returns True when armed. Returns False when the engine cannot instrument the
+        target (including when the real user function cannot be identified); the caller
+        then falls back to the setattr wrapper. Default no-op returns False.
+        """
         _ = self
         return False
 
     def disable_function_level_instrumentation(self, code: CodeType, func: Optional[FunctionType] = None) -> None:
-        """Tear down function-entry instrumentation. Default no-op."""
+        """Tear down function-entry instrumentation armed by enable_function_level_instrumentation.
+
+        ``code`` / ``func`` are the same objects passed to enable. Line breakpoints armed on
+        the same function are preserved. Calls still executing the instrumented function
+        complete normally. Default no-op.
+        """
         _ = self
         _ = code
         _ = func
@@ -76,12 +90,13 @@ class InstrumentationEngine(ABC):
     @abstractmethod
     def disable_breakpoints_for_function(self, code: CodeType, func: FunctionType) -> None:
         """
-        Disable ALL breakpoints for a function and restore it to original state.
+        Disable ALL line-level breakpoints for a function.
 
-        This is an all-or-nothing operation that:
-        - Removes ALL active breakpoints for the function
-        - Restores the function to its original (uninstrumented) form
-        - Cleans up any engine-specific state
+        This is an all-or-nothing operation for line-level breakpoints that:
+        - Removes ALL active line breakpoints for the function
+        - Restores the function to its original (uninstrumented) form, except that
+          function-level instrumentation armed on the same function is kept
+        - Cleans up any line-level engine-specific state
 
         Args:
             code: Code object of the function

@@ -63,8 +63,10 @@ class TestSysMonitoringEngine(InstrumentationEngineTestBase):
                 self.engine._function_unwind_event_handler,
             )
             self.assertEqual(mock_register.call_count, 4)
-            # PY_UNWIND is set globally (not local-event-capable on 3.12-3.14).
-            mock_set_events.assert_called_once_with(sys.monitoring.DEBUGGER_ID, sys.monitoring.events.PY_UNWIND)
+            # PY_UNWIND is global-only (not local-event-capable on 3.12-3.14), so it is
+            # NOT armed at initialize: only while a function-level instrumentation exists.
+            for call in mock_set_events.call_args_list:
+                self.assertFalse(call.args[1] & sys.monitoring.events.PY_UNWIND)
 
             self.assertTrue(self.engine._initialized)
             self.assertEqual(self.engine._hit_count_callback, self.callback)
@@ -782,8 +784,8 @@ class TestSysMonitoringEngineFunctionLevelRecursion(unittest.TestCase):
     correct duration for every frame, not just the innermost.
 
     The original implementation keyed start_ns by (code_id, thread_id), so
-    each recursive call clobbered the outer frame's stamp. Per-thread LIFO
-    of (code_id, start_ns) tuples preserves nested-frame durations."""
+    each recursive call clobbered the outer frame's stamp. Per-invocation
+    state keyed by the executing frame preserves nested-frame durations."""
 
     def setUp(self):
         # pylint: disable=import-outside-toplevel
@@ -835,8 +837,8 @@ class TestSysMonitoringEngineFunctionLevelRecursion(unittest.TestCase):
 
     def test_nested_calls_have_increasing_durations(self):
         """A recursive function with sleep at each level: outer frames must
-        report durations ≥ inner frames'. The test is empirical proof the
-        per-thread stack pops in LIFO order."""
+        report durations ≥ inner frames'. The test is empirical proof each
+        frame's start time is tracked independently."""
         import time as _time  # pylint: disable=import-outside-toplevel
 
         def slow(n):
