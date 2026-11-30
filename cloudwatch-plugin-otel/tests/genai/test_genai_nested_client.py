@@ -177,14 +177,26 @@ def test_a_collected_unended_span_is_forgotten(provider):
     assert not provider.demotion._open
 
 
-def test_a_child_ending_after_its_parent_leaves_no_entry(provider):
+def test_a_child_ending_after_its_parent_still_demotes_it(provider):
+    """A streaming call: botocore's outer span ends when the call returns, genai-bedrock's inner one when the
+    stream is consumed."""
     tracer = provider.get_tracer("test")
     outer = tracer.start_span("outer", kind=CLIENT, attributes={OP: "chat"})
     inner = tracer.start_span("inner", context=trace.set_span_in_context(outer), kind=CLIENT, attributes={OP: "chat"})
     outer.end()
     inner.end()
-    assert _kinds(provider.exporter) == {"inner": CLIENT, "outer": CLIENT}
+    assert _kinds(provider.exporter) == dict(DEMOTED)
     assert not provider.demotion._open
+
+
+@pytest.mark.parametrize("outer_scope,inner_scope", [("botocore", "genai-bedrock"), ("genai-bedrock", "botocore")])
+def test_either_nesting_order_demotes_the_outer_span(provider, outer_scope, inner_scope):
+    """Which instrumentation is outer depends on the load order; the outer one is demoted either way."""
+    with provider.get_tracer(outer_scope).start_as_current_span("outer", kind=CLIENT, attributes={OP: "chat"}):
+        with provider.get_tracer(inner_scope).start_as_current_span("inner", kind=CLIENT, attributes={OP: "chat"}):
+            pass
+    spans = {span.instrumentation_scope.name: span.kind for span in provider.exporter.get_finished_spans()}
+    assert spans == {outer_scope: INTERNAL, inner_scope: CLIENT}
 
 
 def test_no_entry_is_left_after_the_spans_end(provider):
