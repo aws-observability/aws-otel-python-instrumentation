@@ -1027,8 +1027,9 @@ class OpenTelemetryEventHandler:
         if not isinstance(parameters, dict):
             return None
         # CrewAI passes LLMCallStartedEvent.tools through to_serializable(max_depth=5), which replaces every value two
-        # levels inside the schema with its repr(). Detect strings where JSON Schema requires schemas or collections;
-        # schemas can use references, composition, or additionalProperties without defining properties.
+        # levels inside the schema with its repr() (only containers since CrewAI 1.15.46). Detect strings where JSON
+        # Schema requires schemas or collections; schemas can use references, composition, or additionalProperties
+        # without defining properties.
         # Authored strings in intact schemas (for example enum values) must not be interpreted as Python literals.
         serialized = False
         for key in (
@@ -1079,14 +1080,27 @@ class OpenTelemetryEventHandler:
                 )
         if not serialized:
             return parameters
+
         # literal_eval reverses repr() for JSON values. Unrecoverable values, such as inf or nan, drop parameters.
+        # CrewAI 1.15.46+ keeps scalars as they are and only replaces containers with repr(), so a string that is not
+        # a Python literal, such as a required property name, is kept: https://github.com/crewAIInc/crewAI/pull/9914
+        def restore(serialized: Any) -> Any:
+            if not isinstance(serialized, str):
+                return serialized
+            try:
+                return ast.literal_eval(serialized)
+            except (ValueError, SyntaxError):
+                if serialized.startswith(("{", "[")):
+                    raise  # an unrecoverable container repr()
+                return serialized
+
         restored = {}
         try:
             for key, value in parameters.items():
                 if isinstance(value, dict):  # e.g. properties: each property's schema is a repr() string
-                    value = {k: ast.literal_eval(v) for k, v in value.items()}
-                elif isinstance(value, list):  # e.g. required: each name is a repr() string
-                    value = [ast.literal_eval(v) for v in value]
+                    value = {k: restore(v) for k, v in value.items()}
+                elif isinstance(value, list):  # e.g. required: each name is a repr() string before CrewAI 1.15.46
+                    value = [restore(v) for v in value]
                 restored[key] = value  # any other value, e.g. type, was never serialized
         except Exception:  # pylint: disable=broad-exception-caught
             return None
