@@ -28,7 +28,7 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
   while the upstream OpenAI Agents instrumentation is instrumenting; the plugin records `chat` spans for model
   calls made through `LitellmModel` and `AnyLLMModel` (scope `cloudwatch.plugin.otel.genai.openai_agents`; LiteLLM
   calls are left to `opentelemetry-instrumentation-litellm` when it is installed), and warns when
-  `opentelemetry-instrumentation-genai-openai` is missing ([#TBD](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/TBD))
+  `opentelemetry-instrumentation-genai-openai` is missing ([#998](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/998))
 - Fix unbounded span metrics cardinality on SERVER spans: the legacy fallback for
   `server.address`/`server.port` now uses `net.host.name`/`net.host.port` on SERVER spans instead of
   `net.peer.name`/`net.peer.port`, which describe the client (including its ephemeral port)
