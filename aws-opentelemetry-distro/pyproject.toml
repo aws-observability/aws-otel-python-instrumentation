@@ -8,6 +8,8 @@ dynamic = ["version"]
 description = "AWS OpenTelemetry Python Distro"
 readme = "README.rst"
 license = {text = "Apache-2.0"}
+# Copied in from the repository root by the build_wheel action.
+license-files = { globs = ["LICENSE", "SOURCE_CODE_COMPLIANCE"] }
 requires-python = ">=3.10"
 authors = [
   { name = "Amazon Web Services" },

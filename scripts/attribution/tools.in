@@ -1,0 +1,3 @@
+# Tools python_attribution.sh installs. To update: change a pin here, then regenerate requirements.txt with the
+# command at the top of that file.
+pip-licenses==5.5.5

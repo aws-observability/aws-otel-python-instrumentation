@@ -10,5 +10,11 @@ runs:
       run: |
         pip install --upgrade pip setuptools wheel packaging build
         rm -rf ./dist/*
+        # The wheel ships the license and the copied-code attribution; pyproject.toml's license-files picks them up.
+        cp LICENSE attribution/SOURCE_CODE_COMPLIANCE ./aws-opentelemetry-distro/
         cd ./aws-opentelemetry-distro
         python -m build --outdir ../dist
+        wheel_files=$(unzip -Z1 ../dist/*.whl)
+        for f in LICENSE SOURCE_CODE_COMPLIANCE; do
+          grep -q "dist-info/licenses/$f$" <<< "$wheel_files" || { echo "::error::The wheel is missing $f"; exit 1; }
+        done

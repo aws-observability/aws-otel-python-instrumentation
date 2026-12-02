@@ -56,6 +56,11 @@ jobs:
           
           gh run download $RUN_ID -n layer.zip -D layer
 
+      # The layer must ship an attribution/DEPENDENCY_ATTRIBUTION that lists every package inside it. Checked before
+      # anything is published.
+      - name: Check the layer's dependency attribution matches what it ships
+        run: scripts/attribution/check_shipped.sh --layer "layer/$LAYER_ARTIFACT_NAME"
+
       - name: Upload layer artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 #v4.6.2
         with:

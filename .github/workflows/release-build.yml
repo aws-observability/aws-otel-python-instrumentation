@@ -88,6 +88,11 @@ jobs:
           fi
           echo "Wheel version matches requested release version: ${VERSION}"
 
+      # The layer must ship an attribution/DEPENDENCY_ATTRIBUTION that lists every package inside it. Checked before
+      # anything is published.
+      - name: Check the layer's dependency attribution matches what it ships
+        run: scripts/attribution/check_shipped.sh --layer "layer/$LAYER_ARTIFACT_NAME"
+
       - name: Upload SDK wheel artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 #v4.6.2
         with:
@@ -217,6 +222,12 @@ jobs:
             fi
           done
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      # Same check for the image (both architectures), before anything is published.
+      - name: Check the image's dependency attribution matches what it ships
+        env:
+          IMAGE_REF: ${{ steps.validated_image.outputs.ref }}
+        run: scripts/attribution/check_shipped.sh --image "$IMAGE_REF"
 
       # The step below publishes to TestPyPI in order to catch any issues
       - name: Publish to TestPyPI

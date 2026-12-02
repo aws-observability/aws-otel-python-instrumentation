@@ -79,7 +79,16 @@ jobs:
         OPENTELEMETRY_SDK_EXTENSION_AWS_VERSION: ${{ steps.get_versions.outputs.opentelemetry_sdk_extension_aws_version }}
         OPENTELEMETRY_PROPAGATOR_AWS_XRAY_VERSION: ${{ steps.get_versions.outputs.opentelemetry_propagator_aws_xray_version }}
       run: python scripts/update_dependencies.py
-    
+
+    # When the pins changed, put the matching attribution in the same bot commit, so its PR passes the
+    # dependency-attribution check. If regeneration fails, the bump still goes out and its PR's check flags the file.
+    - name: Regenerate dependency attribution
+      run: |
+        if ! git diff --quiet && ! scripts/generate_dependency_attribution.sh; then
+          echo "::warning::Couldn't regenerate attribution/DEPENDENCY_ATTRIBUTION." \
+            "The bump PR's dependency-attribution check will flag it."
+        fi
+
     - name: Check for changes and commit
       id: check_changes
       run: |
@@ -169,6 +178,69 @@ jobs:
             --body "$PR_BODY" \
             --base main \
             --head "$BRANCH_NAME"
+        fi
+
+  # Upstream releases change what the image and layer install without any PR. On nights without an OpenTelemetry
+  # bump (whose PR already carries a regenerated file), refresh attribution/DEPENDENCY_ATTRIBUTION in its own PR.
+  refresh-dependency-attribution:
+    needs: update-dependencies
+    if: needs.update-dependencies.outputs.has_changes == 'false'
+    runs-on:
+      - codebuild-adot-python-runner-${{ github.run_id }}-${{ github.run_attempt }}
+      - image:ubuntu-8.0
+      - instance-size:large
+    env:
+      REFRESH_BRANCH: dependency-attribution-refresh
+    steps:
+    - name: Configure AWS credentials for BOT secrets
+      uses: aws-actions/configure-aws-credentials@a03048d87541d1d9fcf2ecf528a4a65ba9bd7838 #v5.0.0
+      with:
+        role-to-assume: ${{ secrets.AWS_ROLE_ARN_SECRETS_MANAGER }}
+        aws-region: ${{ env.AWS_DEFAULT_REGION }}
+
+    - name: Get Bot secrets
+      uses: aws-actions/aws-secretsmanager-get-secrets@a9a7eb4e2f2871d30dc5b892576fde60a2ecc802 #v2.0.10
+      with:
+        secret-ids: |
+          BOT_TOKEN ,${{ secrets.BOT_TOKEN_SECRET_ARN }}
+        parse-json-secrets: true
+
+    # The bot token (not GITHUB_TOKEN) pushes, so the PR's checks run on every refresh.
+    - name: Checkout repository
+      uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 #5.0.0
+      with:
+        ref: main
+        token: ${{ env.BOT_TOKEN_GITHUB_RW_PATOKEN }}
+
+    - name: Regenerate dependency attribution
+      run: scripts/generate_dependency_attribution.sh
+
+    - name: Create or update PR
+      env:
+        GITHUB_TOKEN: ${{ env.BOT_TOKEN_GITHUB_RW_PATOKEN }}
+      run: |
+        if git diff --quiet -- attribution/DEPENDENCY_ATTRIBUTION; then
+          echo "attribution/DEPENDENCY_ATTRIBUTION is up to date"
+          exit 0
+        fi
+        CHANGES=$(python3 scripts/attribution/summarize_changes.py \
+          <(git show HEAD:attribution/DEPENDENCY_ATTRIBUTION) attribution/DEPENDENCY_ATTRIBUTION)
+        git config user.name "github-actions"
+        git config user.email "github-actions@github.com"
+        git checkout -B "$REFRESH_BRANCH"
+        git commit -am "chore: refresh dependency attribution"
+        git push --force origin "$REFRESH_BRANCH"
+
+        PR_BODY="Upstream releases changed the third-party packages bundled in the Docker image and Lambda layer.
+        This PR regenerates attribution/DEPENDENCY_ATTRIBUTION to match.
+
+        ${CHANGES}
+
+        If the dependency-attribution check reports a disallowed license, follow the instructions in its output before merging."
+        if gh pr view "$REFRESH_BRANCH" --json state --jq '.state' 2>/dev/null | grep -q "OPEN"; then
+          gh pr edit "$REFRESH_BRANCH" --body "$PR_BODY"
+        else
+          gh pr create --title "Refresh dependency attribution" --body "$PR_BODY" --base main --head "$REFRESH_BRANCH"
         fi
 
   publish-nightly-build-status:

@@ -11,6 +11,11 @@ For any change that affects end users of this package, please add an entry under
 If your change does not need a CHANGELOG entry, add the "skip changelog" label to your PR.
 
 ## Unreleased
+- feat: ship third-party attribution with every artifact. The Docker image and Lambda layer now ship
+  `attribution/SOURCE_CODE_COMPLIANCE` (copied source code) and `attribution/DEPENDENCY_ATTRIBUTION` (every bundled
+  third-party dependency, including what is statically linked into `/bin/cp`). In the image these replace
+  `/THIRD-PARTY-LICENSES`; in the layer they are at `/opt/attribution/`. The wheel and sdist now ship `LICENSE` and
+  `SOURCE_CODE_COMPLIANCE` (in the wheel, under `.dist-info/licenses/`).
 - fix(langchain): record each tool call once when it appears in both message content and the tool call list
   ([#968](https://github.com/aws-observability/aws-otel-python-instrumentation/issues/968))
 

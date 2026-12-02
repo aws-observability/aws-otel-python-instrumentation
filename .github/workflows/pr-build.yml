@@ -101,6 +101,13 @@ jobs:
           
           echo "No github.event usage found in run steps"
 
+      # Third-party code copied into the repository must be listed in attribution/SOURCE_CODE_COMPLIANCE.
+      - name: Check copied third-party code is attributed
+        if: always()
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+        run: scripts/attribution/check_copied_code.sh "$BASE_REF"
+
   build-wheel:
     # Fork PRs run on GitHub-hosted runners; the CodeBuild webhook requires approval for them.
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(format('["codebuild-adot-python-runner-{0}-{1}", "image:ubuntu-8.0", "instance-size:large"]', github.run_id, github.run_attempt)) }}
@@ -190,6 +197,77 @@ jobs:
           os: ubuntu-latest
           trivyignore-file: .github/trivy/pr-build.trivyignore.yaml
           platforms: linux/amd64
+
+  # attribution/DEPENDENCY_ATTRIBUTION ships in the image and Lambda layer. Regenerate it from what the image installs,
+  # check every license, and make PRs that change dependencies commit the regenerated file. See attribution/README.md.
+  dependency-attribution:
+    # Fork PRs run on GitHub-hosted runners; the CodeBuild webhook requires approval for them.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(format('["codebuild-adot-python-runner-{0}-{1}", "image:ubuntu-8.0", "instance-size:large"]', github.run_id, github.run_attempt)) }}
+    # Skip on draft PRs and on label-only events; neither affects the attribution.
+    if: ${{ github.event.pull_request.draft == false }}
+    steps:
+      - name: Checkout Repo @ SHA - ${{ github.sha }}
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 #5.0.0
+        with:
+          # Needed to tell whether this PR changed dependencies.
+          fetch-depth: 0
+
+      - name: Test attribution scripts
+        run: python3 -m unittest discover -s scripts/attribution/tests -t scripts/attribution
+
+      # Every PR: check the committed file's licenses. Takes seconds and needs no network.
+      - name: Validate dependency licenses
+        run: scripts/validate_dependency_attribution.sh .github/allowed-licenses.yml
+
+      # Shows reviewers what this PR changes in what ships.
+      - name: Summarize changes to bundled dependencies
+        if: ${{ !cancelled() }}
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+        run: |
+          old="$RUNNER_TEMP/base-attribution.json"
+          git show "$(git merge-base "$BASE_REF" HEAD):attribution/DEPENDENCY_ATTRIBUTION" > "$old" 2>/dev/null \
+            || echo "[]" > "$old"
+          {
+            echo "## Bundled third-party dependencies, compared with the target branch"
+            echo
+            python3 scripts/attribution/summarize_changes.py "$old" attribution/DEPENDENCY_ATTRIBUTION
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Only PRs that can change what the image and layer install regenerate the file, which takes minutes. Upstream
+      # releases that change it without a PR are left to the nightly refresh.
+      - name: Check whether this PR changes dependencies
+        if: ${{ !cancelled() }}
+        id: deps
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+        run: |
+          if git diff --quiet "$(git merge-base "$BASE_REF" HEAD)" HEAD -- \
+              aws-opentelemetry-distro/pyproject.toml Dockerfile lambda-layer/src/Dockerfile \
+              lambda-layer/src/build-lambda-layer.sh tools/cp-utility \
+              scripts/generate_dependency_attribution.sh scripts/attribution attribution/DEPENDENCY_ATTRIBUTION LICENSE; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check committed attribution is up to date
+        if: ${{ !cancelled() && steps.deps.outputs.changed == 'true' }}
+        run: |
+          scripts/generate_dependency_attribution.sh
+          if git diff --quiet -- attribution/DEPENDENCY_ATTRIBUTION; then
+            echo "attribution/DEPENDENCY_ATTRIBUTION is up to date"
+            exit 0
+          fi
+          {
+            echo "## Regenerated attribution differs from the committed file"
+            echo
+            python3 scripts/attribution/summarize_changes.py <(git show HEAD:attribution/DEPENDENCY_ATTRIBUTION) \
+              attribution/DEPENDENCY_ATTRIBUTION
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::This PR changes dependencies." \
+            "Run scripts/generate_dependency_attribution.sh and commit attribution/DEPENDENCY_ATTRIBUTION."
+          exit 1
 
   unit-tests:
     # Fork PRs run on GitHub-hosted runners; the CodeBuild webhook requires approval for them.
@@ -321,7 +399,7 @@ jobs:
   all-pr-checks-pass:
     # Fork PRs run on GitHub-hosted runners; the CodeBuild webhook requires approval for them.
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(format('["codebuild-adot-python-runner-{0}-{1}", "image:ubuntu-8.0", "instance-size:small"]', github.run_id, github.run_attempt)) }}
-    needs: [static-code-checks, lint, spotless, unit-tests, cloudwatch-plugin-otel-unit-tests, build-wheel, build-cloudwatch-plugin-otel, build-and-scan-image, contract-tests, build-lambda]
+    needs: [static-code-checks, lint, spotless, unit-tests, cloudwatch-plugin-otel-unit-tests, build-wheel, build-cloudwatch-plugin-otel, build-and-scan-image, contract-tests, build-lambda, dependency-attribution]
     if: always()
     steps:
       - name: Checkout to get workflow file

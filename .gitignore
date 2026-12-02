@@ -78,3 +78,10 @@ examples/**/build/
 
 # Lambda invoke output
 response.json
+
+# scripts/generate_dependency_attribution.sh work directory
+.temp_attribution/
+
+# Copied in by the build_wheel action so the wheel ships them
+aws-opentelemetry-distro/LICENSE
+aws-opentelemetry-distro/SOURCE_CODE_COMPLIANCE
