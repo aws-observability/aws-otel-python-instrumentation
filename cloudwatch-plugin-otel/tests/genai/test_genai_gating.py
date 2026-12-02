@@ -7,14 +7,23 @@ import subprocess
 import sys
 
 import pytest
-from genai_helpers import FakeLangChainInstrumentor, FakeLlamaIndexInstrumentor, child_env, run_child, summary_parts
+from genai_helpers import (
+    FakeLangChainInstrumentor,
+    FakeLlamaIndexInstrumentor,
+    FakeOpenAIAgentsInstrumentor,
+    child_env,
+    run_child,
+    summary_parts,
+)
 from plugins.opentelemetry.cloudwatch import _auto_instrumentation
 from plugins.opentelemetry.cloudwatch.genai import _pipeline
 from plugins.opentelemetry.cloudwatch.genai import langchain as lc
+from plugins.opentelemetry.cloudwatch.genai import openai_agents as oa
 
 from opentelemetry import propagate, trace
 
-INTEGRATIONS = ("langchain", "llama_index", "strands")
+INTEGRATIONS = ("langchain", "llama_index", "openai_agents", "strands")
+FIXTURES = {"langchain": "genai_active", "llama_index": "llama_index_active", "openai_agents": "openai_agents_active"}
 
 
 def _state():
@@ -24,16 +33,18 @@ def _state():
 
 @pytest.fixture
 def use(request, installed, monkeypatch):
-    """Puts integrations in use: LangChain and LlamaIndex as (fake) instrumenting singletons, Strands as an
-    installed distribution. The LangChain step never activates the real instrumentor."""
+    """Puts integrations in use: LangChain, LlamaIndex and OpenAI Agents as (fake) instrumenting singletons, Strands
+    as an installed distribution. The LangChain step never activates the real instrumentor, and the OpenAI Agents
+    model-call step never registers a processor."""
     monkeypatch.setattr(lc, "_langchain_core_present", lambda: False)
+    monkeypatch.setattr(oa, "model_calls_step", lambda: None)
 
     def use(*names):
         for name in names:
             if name == "strands":
                 installed[_pipeline.STRANDS_DIST] = "1.68.0"
             else:
-                request.getfixturevalue({"langchain": "genai_active", "llama_index": "llama_index_active"}[name])
+                request.getfixturevalue(FIXTURES[name])
 
     return use
 
@@ -44,10 +55,12 @@ def test_the_gate_truth_table(use, names):
     assert _pipeline.genai_instrumentation_active() is bool(names)
 
 
-def test_the_gate_follows_the_instrumentor_singletons(genai_active, llama_index_active):
+def test_the_gate_follows_the_instrumentor_singletons(genai_active, llama_index_active, openai_agents_active):
     FakeLangChainInstrumentor().uninstrument()
     assert _pipeline.genai_instrumentation_active()
     FakeLlamaIndexInstrumentor().uninstrument()
+    assert _pipeline.genai_instrumentation_active()
+    FakeOpenAIAgentsInstrumentor().uninstrument()
     assert not _pipeline.genai_instrumentation_active()  # the modules are still imported, but not instrumenting
 
 
@@ -89,22 +102,24 @@ def test_the_kill_switch_covers_every_integration(use, span_exporter, monkeypatc
 
 IMPORT_CHECK = """
 import importlib.metadata, json, sys
-from plugins.opentelemetry.cloudwatch.genai import _pipeline, llama_index
+from plugins.opentelemetry.cloudwatch.genai import _pipeline, llama_index, openai_agents
 active = _pipeline.genai_instrumentation_active()
 _pipeline.strands_step()
 llama_index.llama_index_step()
+openai_agents.openai_agents_step()
+openai_agents.model_calls_step()
 try:
     importlib.metadata.version("strands-agents")
     strands = True
 except importlib.metadata.PackageNotFoundError:
     strands = False
-frameworks = ("strands", "llama_index", "langchain_core", "opentelemetry.instrumentation.genai")
+frameworks = ("strands", "llama_index", "langchain_core", "agents", "litellm", "opentelemetry.instrumentation.genai")
 imported = sorted(name for name in sys.modules if name.startswith(frameworks))
 print(json.dumps({"active": active, "strands_installed": strands, "imported": imported}))
 """
 
 
-def test_the_gate_and_the_llama_index_step_import_nothing():
+def test_the_gate_and_the_framework_steps_import_nothing():
     """With the real installed distributions, in a fresh interpreter."""
     proc = subprocess.run(
         [sys.executable, "-I", "-c", IMPORT_CHECK], capture_output=True, text=True, env=child_env(), check=False
