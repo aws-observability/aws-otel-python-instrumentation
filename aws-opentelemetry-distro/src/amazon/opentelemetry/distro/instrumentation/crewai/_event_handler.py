@@ -9,7 +9,10 @@ import re
 import sys
 import unicodedata
 from dataclasses import dataclass
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+
+from packaging.version import Version
 
 from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils import (
     GEN_AI_WORKFLOW_NAME,
@@ -1016,18 +1019,6 @@ class OpenTelemetryEventHandler:
         return defs
 
     @staticmethod
-    @functools.lru_cache(maxsize=None)
-    def _crewai_serializes_scalars() -> bool:
-        # Before CrewAI 1.15.46, to_serializable replaced every value at its depth limit with repr(), scalars included.
-        # Since then only containers are replaced: https://github.com/crewAIInc/crewAI/pull/9914
-        try:
-            from crewai.utilities.serialization import to_serializable  # pylint: disable=import-outside-toplevel
-
-            return to_serializable(["x"], max_depth=1) == ["'x'"]
-        except Exception:  # pylint: disable=broad-exception-caught
-            return False
-
-    @staticmethod
     def _normalize_tool_parameters(  # pylint: disable=too-many-branches
         parameters: Any,
     ) -> Optional[Dict[str, Any]]:
@@ -1115,6 +1106,16 @@ class OpenTelemetryEventHandler:
         except Exception:  # pylint: disable=broad-exception-caught
             return None
         return restored
+
+    @staticmethod
+    @functools.lru_cache(maxsize=None)
+    def _crewai_serializes_scalars() -> bool:
+        # Before CrewAI 1.15.46, to_serializable replaced every value at its depth limit with repr(), scalars included.
+        # Since then only containers are replaced: https://github.com/crewAIInc/crewAI/pull/9914
+        try:
+            return Version(version("crewai")) < Version("1.15.46")
+        except Exception:  # pylint: disable=broad-exception-caught
+            return False
 
     @staticmethod
     def _normalize_tool_name(name: str, used_names: Optional[set[str]] = None) -> str:
