@@ -2166,6 +2166,7 @@ class TestCrewAIInstrumentor(TestCase):
 
         class RecursiveOrderArguments(BaseModel):
             order: OrderNode
+            label: str = Field(alias="42")
 
         @tool
         def describe_order_tree(order: dict[str, Any]) -> str:

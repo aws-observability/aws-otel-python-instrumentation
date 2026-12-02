@@ -3,6 +3,7 @@
 # pylint: disable=too-many-lines
 
 import ast
+import functools
 import hashlib
 import re
 import sys
@@ -1015,6 +1016,18 @@ class OpenTelemetryEventHandler:
         return defs
 
     @staticmethod
+    @functools.lru_cache(maxsize=None)
+    def _crewai_serializes_scalars() -> bool:
+        # Before CrewAI 1.15.46, to_serializable replaced every value at its depth limit with repr(), scalars included.
+        # Since then only containers are replaced: https://github.com/crewAIInc/crewAI/pull/9914
+        try:
+            from crewai.utilities.serialization import to_serializable  # pylint: disable=import-outside-toplevel
+
+            return to_serializable(["x"], max_depth=1) == ["'x'"]
+        except Exception:  # pylint: disable=broad-exception-caught
+            return False
+
+    @staticmethod
     def _normalize_tool_parameters(  # pylint: disable=too-many-branches
         parameters: Any,
     ) -> Optional[Dict[str, Any]]:
@@ -1082,17 +1095,14 @@ class OpenTelemetryEventHandler:
             return parameters
 
         # literal_eval reverses repr() for JSON values. Unrecoverable values, such as inf or nan, drop parameters.
-        # CrewAI 1.15.46+ keeps scalars as they are and only replaces containers with repr(), so a string that is not
-        # a Python literal, such as a required property name, is kept: https://github.com/crewAIInc/crewAI/pull/9914
-        def restore(serialized: Any) -> Any:
-            if not isinstance(serialized, str):
-                return serialized
-            try:
-                return ast.literal_eval(serialized)
-            except (ValueError, SyntaxError):
-                if serialized.startswith(("{", "[")):
-                    raise  # an unrecoverable container repr()
-                return serialized
+        # Since CrewAI 1.15.46 only containers are a repr(), so any other string is authored and kept, e.g. a required
+        # name "42" that would otherwise decode to an int.
+        scalars_serialized = OpenTelemetryEventHandler._crewai_serializes_scalars()
+
+        def restore(value: Any) -> Any:
+            if isinstance(value, str) and (scalars_serialized or value.startswith(("{", "["))):
+                return ast.literal_eval(value)
+            return value
 
         restored = {}
         try:
