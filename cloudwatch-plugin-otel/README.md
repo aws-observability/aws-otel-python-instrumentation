@@ -54,24 +54,23 @@ metrics are recorded.
 ## GenAI observability
 
 The plugin bridges OpenTelemetry GenAI instrumentations to the CloudWatch GenAI observability console and
-AgentCore Evaluations.
+AgentCore Evaluations. GenAI features apply under auto-instrumentation (`opentelemetry-instrument`).
 
 Supported:
 
 - LangChain / LangGraph, with the upstream `opentelemetry-instrumentation-genai-langchain`, which you install. It
   works with only `langchain-core` installed.
-
-### Usage
-
-Install the instrumentation alongside the plugin. GenAI features apply under auto-instrumentation
-(`opentelemetry-instrument`).
-
-```shell
-pip install opentelemetry-instrumentation-genai-langchain
-```
+- LlamaIndex, with the upstream `opentelemetry-instrumentation-genai-llama-index` and a provider instrumentation
+  for your model client (Bedrock: `opentelemetry-instrumentation-genai-bedrock`), which you install. The plugin
+  warns if either is missing. With Bedrock Converse streaming, model-call spans lose the request context (a
+  LlamaIndex issue), so use `streaming=False` for evaluable sessions.
+- Strands Agents, with no extra install: Strands emits its own spans, and the plugin adds the session and agent
+  identity. Any process with `strands-agents` installed is treated as a Strands agent; set
+  `CW_PLUGIN_GENAI_ENABLED=false` if it isn't one.
 
 ### Content capture
 
+For util-genai-based instrumentations (LangChain, LlamaIndex and its provider instrumentations),
 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` controls whether prompts, responses and tool arguments/results
 are recorded:
 
@@ -83,6 +82,9 @@ are recorded:
 | `SPAN_AND_EVENT` | on span attributes and in log events |
 
 For AgentCore Evaluations, set `true` or `SPAN_ONLY`.
+
+Strands records prompts, responses and tool input/output by default, regardless of this variable. Its own setting
+controls that: for example, `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_unredacted_attributes=` redacts all of them.
 
 ### Sessions and agent identity
 
