@@ -109,3 +109,14 @@ def test_general_library_shadowed_by_an_earlier_entry_does_not_deactivate(payloa
     state, stderr = run_python(operator_pythonpath(payload, vendor))
     assert state["initialized"]
     assert "cannot auto-instrument" not in stderr
+
+
+# ADOT patch 0004: the warning used to carry the whole command line, so any secret in the arguments went to stderr.
+def test_skip_warning_names_the_program_but_not_its_arguments(payload):
+    bootstrap = payload / "_otel_packaging_sitecustomize.py"
+    text = re.sub(r"_SUPPORTED_PYTHON_MINORS = \([0-9, ]*\)", "_SUPPORTED_PYTHON_MINORS = (99,)", bootstrap.read_text())
+    bootstrap.write_text(text)
+    _, stderr = run_python(operator_pythonpath(payload), args=["--db-password", "hunter2"])
+    assert "unsupported Python version" in stderr
+    assert "[-c]" in stderr
+    assert "hunter2" not in stderr

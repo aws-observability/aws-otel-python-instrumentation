@@ -17,7 +17,7 @@ so that we track upstream instead of maintaining our own.
 | `vendor/sitecustomize.py`, `vendor/NOTICE` | The upstream file and its repository's NOTICE, unchanged |
 | `patches/*.patch` | ADOT changes to the upstream file, applied in order |
 | `adot_sitecustomize.py` | Entry point the operator's `PYTHONPATH` loads; runs the bootstrap |
-| `build.sh` | Installs all of this into a payload; called by the root `Dockerfile` |
+| `build.sh` | Installs all of this into a payload; called by the root `Dockerfile`. The installed bootstrap starts with a header naming the upstream commit and the patches applied |
 | `tests/` | Tests for `build.sh`, the patched bootstrap, and the entry point |
 
 ## How it runs
@@ -52,15 +52,27 @@ libraries are not listed, so the check does not change which applications are in
 | `0001` | The double-instrumentation check never deactivates; it reports at debug level (`OTEL_INJECTOR_LOG_LEVEL=debug`) | Applications commonly depend on OpenTelemetry packages without instrumenting themselves; Apache Airflow depends on `opentelemetry-exporter-otlp` |
 | `0002` | The payload goes back to its position on `sys.path` instead of the end | The ADOT image has always kept its packages ahead of the application's `site-packages`; moving it behind them changes which versions applications run with |
 | `0003` | `OTEL_{TRACES,METRICS,LOGS}_EXPORTER` are not set | Upstream selects its own vendored exporters, which the ADOT payload does not contain; the ADOT distro sets its own defaults |
+| `0004` | The skip warning names the program (`argv[0]`), not the whole command line | Arguments can carry secrets (`--db-password …`), and the warning goes to stderr, from where it is usually collected into the application's logs |
 
 Each patch is a candidate for an upstream option; drop it here once upstream has one.
 
 ## Updating upstream
 
-1. Copy `packaging/common/python/sitecustomize.py` and `NOTICE` at the new commit to `vendor/`.
-2. Update `UPSTREAM_COMMIT` and `UPSTREAM_SHA256` in `UPSTREAM`.
-3. Re-apply `patches/` and refresh any that no longer apply. Drop those upstream has absorbed.
-4. Run the tests.
+The vendored file is pinned to one upstream commit (`UPSTREAM_COMMIT`), and the build never downloads anything:
+upstream changes have no effect until this directory is updated. We upgrade only for a concrete reason, such as a
+security fix or a bug that affects us, never routinely.
+
+An upgrade is one pull request that:
+
+1. Replaces `vendor/sitecustomize.py` and `vendor/NOTICE` with upstream's files at the new commit.
+2. Updates `UPSTREAM_COMMIT` and `UPSTREAM_SHA256` in `UPSTREAM`, and the commit in `THIRD-PARTY-LICENSES`.
+   Changing only the commit fails the build: `build.sh` checks the vendored file against `UPSTREAM_SHA256`.
+3. Re-applies `patches/` by running `build.sh`. Refresh a patch that no longer applies, and drop one that upstream
+   has absorbed.
+4. Runs the tests.
+
+The reviewer reads the diff of `vendor/sitecustomize.py`, which is exactly upstream's changes between the two
+commits, and confirms none of them adds behavior we do not support.
 
 ## Tests
 

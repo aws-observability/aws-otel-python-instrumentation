@@ -103,12 +103,36 @@ def operator_pythonpath(payload, *customer_entries):
     return os.pathsep.join([str(payload / AUTO_INSTRUMENTATION), *map(str, customer_entries), str(payload)])
 
 
-def run_python(pythonpath, extra_env=None, script=STATE_SCRIPT, python=sys.executable):
+def run_python(pythonpath, extra_env=None, script=STATE_SCRIPT, python=sys.executable, args=()):
     """Start a Python process the way the operator would and return (state, stderr)."""
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"}
     env.update(extra_env or {})
-    result = subprocess.run([python, "-c", script], capture_output=True, text=True, env=env, check=False)
+    result = subprocess.run([python, "-c", script, *args], capture_output=True, text=True, env=env, check=False)
     assert result.returncode == 0, result.stderr
     states = [line[len("STATE ") :] for line in result.stdout.splitlines() if line.startswith("STATE ")]
     assert len(states) == 1, result.stdout
     return json.loads(states[0]), result.stderr
+
+
+def run_in_container(image, command, env=None, copy_in=(), copy_out=()):
+    """Run ``command`` in a fresh ``image`` container and return the completed process.
+
+    Files go in and out with ``docker cp`` rather than bind mounts: on CI runners whose Docker daemon does not share the
+    job's filesystem (such as CodeBuild), a bind mount of a test's temporary directory comes up empty. ``copy_in`` and
+    ``copy_out`` are (source, destination) pairs; ``copy_out`` runs after the command exits."""
+    create = ["docker", "create", "--network", "none"]
+    for name, value in (env or {}).items():
+        create += ["-e", f"{name}={value}"]
+    container = subprocess.run([*create, image, *command], capture_output=True, text=True, check=True).stdout.strip()
+    try:
+        for source, destination in copy_in:
+            copy = ["docker", "cp", str(source), f"{container}:{destination}"]
+            subprocess.run(copy, capture_output=True, check=True)
+        result = subprocess.run(["docker", "start", "--attach", container], capture_output=True, text=True, check=False)
+        for source, destination in copy_out:
+            subprocess.run(
+                ["docker", "cp", f"{container}:{source}", str(destination)], capture_output=True, check=False
+            )
+        return result
+    finally:
+        subprocess.run(["docker", "rm", "--force", container], capture_output=True, check=False)

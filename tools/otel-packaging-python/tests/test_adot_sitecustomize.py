@@ -6,10 +6,16 @@ payload root and, when the bootstrap deactivates, removes the directories the bo
 import os
 import py_compile
 import shutil
-import subprocess
 
 import pytest
-from conftest import AUTO_INSTRUMENTATION, STATE_SCRIPT, TOOL_DIRECTORY, operator_pythonpath, run_python
+from conftest import (
+    AUTO_INSTRUMENTATION,
+    STATE_SCRIPT,
+    TOOL_DIRECTORY,
+    operator_pythonpath,
+    run_in_container,
+    run_python,
+)
 
 # Interpreters older than the payload supports, which the operator injects into just the same. They must parse both
 # files and start the application with its own packages.
@@ -94,15 +100,12 @@ def test_old_interpreters_start_without_the_payload(payload, tmp_path, version):
         f"print([p for p in sys.path if p.startswith('{mount}')]); "
         "print(repr(os.environ.get('PYTHONPATH')))"
     )
-    result = subprocess.run(
-        [
-            "docker", "run", "--rm", "--network", "none",
-            "-v", f"{payload}:{mount}:ro", "-v", f"{app}:/app:ro",
-            "-e", "PYTHONPATH=" + pythonpath, "-e", "PYTHONDONTWRITEBYTECODE=1",
-            f"python:{version}-slim", "python", "-c", script,
-        ],
-        capture_output=True, text=True, check=False,
-    )  # fmt: skip
+    result = run_in_container(
+        f"python:{version}-slim",
+        ["python", "-c", script],
+        env={"PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"},
+        copy_in=[(payload, mount), (app, "/app")],
+    )
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == ["application", "[]", "'/app'"]
     assert f"unsupported Python version: {version}" in result.stderr
