@@ -3,12 +3,16 @@
 # pylint: disable=too-many-lines
 
 import ast
+import functools
 import hashlib
 import re
 import sys
 import unicodedata
 from dataclasses import dataclass
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+
+from packaging.version import Version
 
 from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils import (
     GEN_AI_WORKFLOW_NAME,
@@ -1027,8 +1031,9 @@ class OpenTelemetryEventHandler:
         if not isinstance(parameters, dict):
             return None
         # CrewAI passes LLMCallStartedEvent.tools through to_serializable(max_depth=5), which replaces every value two
-        # levels inside the schema with its repr(). Detect strings where JSON Schema requires schemas or collections;
-        # schemas can use references, composition, or additionalProperties without defining properties.
+        # levels inside the schema with its repr() (only containers since CrewAI 1.15.46). Detect strings where JSON
+        # Schema requires schemas or collections; schemas can use references, composition, or additionalProperties
+        # without defining properties.
         # Authored strings in intact schemas (for example enum values) must not be interpreted as Python literals.
         serialized = False
         for key in (
@@ -1079,18 +1084,38 @@ class OpenTelemetryEventHandler:
                 )
         if not serialized:
             return parameters
+
         # literal_eval reverses repr() for JSON values. Unrecoverable values, such as inf or nan, drop parameters.
+        # Since CrewAI 1.15.46 only containers are a repr(), so any other string is authored and kept, e.g. a required
+        # name "42" that would otherwise decode to an int.
+        scalars_serialized = OpenTelemetryEventHandler._crewai_serializes_scalars()
+
+        def restore(value: Any) -> Any:
+            if isinstance(value, str) and (scalars_serialized or value.startswith(("{", "["))):
+                return ast.literal_eval(value)
+            return value
+
         restored = {}
         try:
             for key, value in parameters.items():
                 if isinstance(value, dict):  # e.g. properties: each property's schema is a repr() string
-                    value = {k: ast.literal_eval(v) for k, v in value.items()}
-                elif isinstance(value, list):  # e.g. required: each name is a repr() string
-                    value = [ast.literal_eval(v) for v in value]
+                    value = {k: restore(v) for k, v in value.items()}
+                elif isinstance(value, list):  # e.g. required: each name is a repr() string before CrewAI 1.15.46
+                    value = [restore(v) for v in value]
                 restored[key] = value  # any other value, e.g. type, was never serialized
         except Exception:  # pylint: disable=broad-exception-caught
             return None
         return restored
+
+    @staticmethod
+    @functools.lru_cache(maxsize=None)
+    def _crewai_serializes_scalars() -> bool:
+        # Before CrewAI 1.15.46, to_serializable replaced every value at its depth limit with repr(), scalars included.
+        # Since then only containers are replaced: https://github.com/crewAIInc/crewAI/pull/9914
+        try:
+            return Version(version("crewai")) < Version("1.15.46")
+        except Exception:  # pylint: disable=broad-exception-caught
+            return False
 
     @staticmethod
     def _normalize_tool_name(name: str, used_names: Optional[set[str]] = None) -> str:
