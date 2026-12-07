@@ -82,5 +82,9 @@ tox -e 3.11-otel-packaging-python
 
 `RUN_DOCKER_TESTS=1` also runs the old-interpreter tests, which start `python:2.7-slim` to `python:3.9-slim` containers.
 
+`ADOT_IMAGE=<image>` also runs the built-image tests: they copy `/autoinstrumentation` out of an operator image and
+start it with the operator's `PYTHONPATH` and `OTEL_*` variables on `python:3.11-slim` (auto-instrumentation starts) and
+`python:3.9-slim` (it is skipped). The PR build runs them against the image it builds.
+
 Run the tests on a Python the payload supports (`SUPPORTED_PYTHON_MINORS` in `UPSTREAM`). On any other version the
 bootstrap skips auto-instrumentation by design, so the tests fail on purpose rather than pass for the wrong reason.

@@ -191,6 +191,21 @@ jobs:
           trivyignore-file: .github/trivy/pr-build.trivyignore.yaml
           platforms: linux/amd64
 
+      # The otel-packaging-python tests use a fake payload. These start the payload of the image just built on
+      # python:3.11-slim (auto-instrumentation starts) and python:3.9-slim (it is skipped). The payload is the same in
+      # every matrix leg (the Dockerfile installs it on Python 3.11), so once is enough.
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c #v6.0.0
+        if: ${{ matrix.python-version == '3.11' }}
+        with:
+          python-version: '3.11'
+      - name: Test the built image on a supported and an unsupported Python
+        if: ${{ matrix.python-version == '3.11' }}
+        env:
+          ADOT_IMAGE: pr-build/3.11
+        run: |
+          pip install tox
+          tox -e 3.11-otel-packaging-python -- -ra -k built_image
+
   unit-tests:
     # Fork PRs run on GitHub-hosted runners; the CodeBuild webhook requires approval for them.
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(format('["codebuild-adot-python-runner-{0}-{1}", "image:ubuntu-8.0", "instance-size:large"]', github.run_id, github.run_attempt)) }}

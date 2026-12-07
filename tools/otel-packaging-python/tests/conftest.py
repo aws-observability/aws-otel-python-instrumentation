@@ -98,6 +98,26 @@ def fixture_payload(tmp_path):
     return root
 
 
+# The payload fixture above stands in for initialize(), so it cannot show that the real SDK starts. This one is the
+# payload of a built operator image (ADOT_IMAGE, for example pr-build/3.11 in the PR build), copied out of the image's
+# /autoinstrumentation the way the operator's init container copies it.
+@pytest.fixture(name="image_payload", scope="session")
+def fixture_image_payload(tmp_path_factory):
+    image = os.environ.get("ADOT_IMAGE")
+    if not image:
+        pytest.skip("starts the payload of a built operator image; set ADOT_IMAGE")
+    root = tmp_path_factory.mktemp("image") / "otel-auto-instrumentation-python"
+    # The image is FROM scratch with no command, so docker create needs one; it never runs.
+    create = ["docker", "create", image, "/bin/cp"]
+    container = subprocess.run(create, capture_output=True, text=True, check=True).stdout.strip()
+    try:
+        copy = ["docker", "cp", f"{container}:/autoinstrumentation", str(root)]
+        subprocess.run(copy, capture_output=True, text=True, check=True)
+    finally:
+        subprocess.run(["docker", "rm", "--force", container], capture_output=True, check=False)
+    return root
+
+
 def operator_pythonpath(payload, *customer_entries):
     """PYTHONPATH as the operator sets it: the auto_instrumentation directory, the customer's entries, the payload."""
     return os.pathsep.join([str(payload / AUTO_INSTRUMENTATION), *map(str, customer_entries), str(payload)])

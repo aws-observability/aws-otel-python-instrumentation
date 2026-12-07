@@ -3,10 +3,11 @@
 """Tests for the OpenTelemetry Packaging bootstrap (vendor/sitecustomize.py) as build.sh installs it, with ADOT's
 patches: the decisions it makes in a process started the way the operator starts it."""
 
+import json
 import re
 import sys
 
-from conftest import operator_pythonpath, run_python, write_distribution
+from conftest import AUTO_INSTRUMENTATION, operator_pythonpath, run_in_container, run_python, write_distribution
 
 
 def _bundle_entries(state, payload):
@@ -120,3 +121,90 @@ def test_skip_warning_names_the_program_but_not_its_arguments(payload):
     assert "unsupported Python version" in stderr
     assert "[-c]" in stderr
     assert "hunter2" not in stderr
+
+
+# The tests below start the payload of the built operator image (the image_payload fixture), not the fake one: they
+# show that the real SDK starts on a supported Python and that the real image skips an unsupported one, which nothing
+# else checks before merge. The containers get the operator's PYTHONPATH and the OTEL_* variables it sets with
+# Application Signals enabled (amazon-cloudwatch-agent-operator pkg/instrumentation/python.go and
+# defaultinstrumentation.go); the endpoints are unreachable, since run_in_container gives them no network.
+IMAGE_MOUNT = "/otel-auto-instrumentation-python"
+CLOUDWATCH_AGENT = "cloudwatch-agent.amazon-cloudwatch"
+OPERATOR_ENV = {
+    "PYTHONPATH": f"{IMAGE_MOUNT}/{AUTO_INSTRUMENTATION.as_posix()}:{IMAGE_MOUNT}",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "OTEL_SERVICE_NAME": "built-image-test",
+    "OTEL_PYTHON_DISTRO": "aws_distro",
+    "OTEL_PYTHON_CONFIGURATOR": "aws_configurator",
+    "OTEL_AWS_APPLICATION_SIGNALS_ENABLED": "true",
+    "OTEL_AWS_APPLICATION_SIGNALS_EXPORTER_ENDPOINT": f"http://{CLOUDWATCH_AGENT}:4316/v1/metrics",
+    "OTEL_TRACES_SAMPLER": "xray",
+    "OTEL_TRACES_SAMPLER_ARG": f"endpoint=http://{CLOUDWATCH_AGENT}:2000",
+    "OTEL_TRACES_EXPORTER": "otlp",
+    "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": f"http://{CLOUDWATCH_AGENT}:4316/v1/traces",
+    "OTEL_METRICS_EXPORTER": "none",
+    "OTEL_LOGS_EXPORTER": "none",
+}
+
+# The application: it imports urllib3, which both the payload and (in the skip test) its own site-packages provide.
+IMAGE_STATE_SCRIPT = """
+import json, os, sys
+try:
+    import urllib3
+    urllib3_file = urllib3.__file__
+except ImportError:
+    urllib3_file = None
+try:
+    from opentelemetry import trace
+    provider = type(trace.get_tracer_provider())
+    provider = provider.__module__ + "." + provider.__name__
+except ImportError:
+    provider = None
+print("STATE " + json.dumps({
+    "sys_path": sys.path,
+    "pythonpath": os.environ.get("PYTHONPATH"),
+    "distro_loaded": "amazon.opentelemetry.distro" in sys.modules,
+    "tracer_provider": provider,
+    "urllib3": urllib3_file,
+}))
+"""
+
+
+def _run_built_image(image_payload, python_image, copy_in=()):
+    result = run_in_container(
+        python_image,
+        ["python", "-c", IMAGE_STATE_SCRIPT],
+        env=OPERATOR_ENV,
+        copy_in=[(image_payload, IMAGE_MOUNT), *copy_in],
+    )
+    assert result.returncode == 0, result.stderr
+    states = [line[len("STATE ") :] for line in result.stdout.splitlines() if line.startswith("STATE ")]
+    assert len(states) == 1, result.stdout + result.stderr
+    return json.loads(states[0]), result.stderr
+
+
+def test_built_image_starts_auto_instrumentation_on_a_supported_python(image_payload):
+    state, stderr = _run_built_image(image_payload, "python:3.11-slim")
+    assert "cannot auto-instrument" not in stderr
+    assert state["distro_loaded"]
+    assert state["tracer_provider"] == "opentelemetry.sdk.trace.TracerProvider"
+    assert state["urllib3"].startswith(IMAGE_MOUNT + "/")
+
+
+def test_built_image_skips_an_unsupported_python(image_payload, tmp_path):
+    # The application ships its own urllib3. Before the bootstrap, the payload's urllib3 2.x came first and broke it.
+    own_urllib3 = tmp_path / "urllib3"
+    own_urllib3.mkdir()
+    (own_urllib3 / "__init__.py").write_text("__version__ = '1.26.20'\n")
+    site_packages = "/usr/local/lib/python3.9/site-packages"
+    state, stderr = _run_built_image(
+        image_payload, "python:3.9-slim", copy_in=[(own_urllib3, f"{site_packages}/urllib3")]
+    )
+    assert "cannot auto-instrument Python process: unsupported Python version: 3.9" in stderr
+    assert not state["distro_loaded"]
+    assert state["tracer_provider"] is None
+    assert state["urllib3"] == f"{site_packages}/urllib3/__init__.py"
+    assert [entry for entry in state["sys_path"] if entry.startswith(IMAGE_MOUNT)] == []
+    assert IMAGE_MOUNT not in state["pythonpath"]
