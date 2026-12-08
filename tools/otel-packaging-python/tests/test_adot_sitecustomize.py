@@ -5,7 +5,6 @@ payload root and, when the bootstrap deactivates, removes the directories the bo
 
 import os
 import py_compile
-import shutil
 
 import pytest
 from conftest import (
@@ -80,7 +79,7 @@ def test_shim_and_bootstrap_compile_on_this_interpreter(payload, tmp_path):
 
 
 @pytest.mark.skipif(
-    os.environ.get("RUN_DOCKER_TESTS") != "1" or shutil.which("docker") is None,
+    os.environ.get("RUN_DOCKER_TESTS") != "1",
     reason="starts python:<version>-slim containers; set RUN_DOCKER_TESTS=1",
 )
 @pytest.mark.parametrize("version", OLD_INTERPRETERS)
