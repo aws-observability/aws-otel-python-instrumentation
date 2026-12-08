@@ -1,5 +1,7 @@
-opentelemetry-api
-opentelemetry-sdk
+# util-genai 1.3b0 passes get_logger() arguments positionally, which opentelemetry-api 1.46 rejects;
+# lift once a util-genai release includes open-telemetry/opentelemetry-python-genai#1175.
+opentelemetry-api < 1.46
+opentelemetry-sdk < 1.46
 opentelemetry-instrumentation
 opentelemetry-semantic-conventions
 opentelemetry-test-utils
@@ -8,3 +10,6 @@ opentelemetry-instrumentation-flask
 opentelemetry-instrumentation-requests
 opentelemetry-instrumentation-sqlalchemy
 opentelemetry-instrumentation-sqlite3
+opentelemetry-instrumentation-genai-langchain
+langchain-core
+langgraph
