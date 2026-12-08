@@ -21,5 +21,9 @@ botocore~=1.0
 bytecode>=0.13.0
 flask>=2.0.0
 fastapi>=0.68.0
+# fastapi depends on opentelemetry-api without a version, so the lint env would get the latest, while pylint checks
+# the distro's code against the API it pins. Keep this equal to opentelemetry-api in
+# aws-opentelemetry-distro/pyproject.toml.
+opentelemetry-api==1.45.2
 starlette>=0.14.2
 django>=3.2
