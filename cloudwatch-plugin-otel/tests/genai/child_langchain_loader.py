@@ -8,6 +8,7 @@ entry point, makes one chat-model call, and prints a JSON report on stdout.
 """
 import json
 import logging
+import os
 import sys
 
 from opentelemetry import trace
@@ -16,6 +17,10 @@ from opentelemetry.instrumentation.distro import DefaultDistro
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `-I` leaves this directory off sys.path
+
+from child_e2e import hide_frameworks  # noqa: E402  pylint: disable=wrong-import-position
 
 PLUGIN_DIST = "cloudwatch-plugin-otel"
 
@@ -31,6 +36,7 @@ class _Collect(logging.Handler):
 
 def main():
     sys.path.insert(0, sys.argv[1])
+    hide_frameworks("strands")
     collector = _Collect()
     logging.getLogger().addHandler(collector)
     logging.getLogger().setLevel(logging.DEBUG)

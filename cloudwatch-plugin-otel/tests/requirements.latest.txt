@@ -13,3 +13,8 @@ opentelemetry-instrumentation-sqlite3
 opentelemetry-instrumentation-genai-langchain
 langchain-core
 langgraph
+opentelemetry-instrumentation-genai-llama-index
+opentelemetry-instrumentation-genai-bedrock
+llama-index-core < 0.15
+llama-index-llms-bedrock-converse < 0.17
+strands-agents < 2
