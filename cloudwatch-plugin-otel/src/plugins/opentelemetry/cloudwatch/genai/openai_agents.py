@@ -24,7 +24,7 @@ from plugins.opentelemetry.cloudwatch.genai._settings import warn_once
 UPSTREAM_DIST = "opentelemetry-instrumentation-genai-openai-agents"
 UPSTREAM_MODULE = "opentelemetry.instrumentation.genai.openai_agents"
 OPENAI_DIST = "opentelemetry-instrumentation-genai-openai"
-OPENLLMETRY_LITELLM_DIST = "opentelemetry-instrumentation-litellm"
+OPENLLMETRY_LITELLM_MODULE = "opentelemetry.instrumentation.litellm"
 _GENERATION_MODULE = "plugins.opentelemetry.cloudwatch.genai._openai_agents_generation"
 
 INSTRUMENTED = "instrumented"
@@ -44,6 +44,15 @@ def _upstream_instance():
 
 def upstream_instrumented() -> bool:
     instance = _upstream_instance()
+    return instance is not None and instance.is_instrumented_by_opentelemetry
+
+
+def openllmetry_litellm_instrumenting() -> bool:
+    """Whether OpenLLMetry's LiteLLM instrumentor (``opentelemetry-instrumentation-litellm``) is instrumenting, read
+    from its singleton as ``upstream_instrumented`` does. Installed alone is not enough: disabled, failing to import,
+    or pulled in by another package (``traceloop-sdk``), it records nothing."""
+    cls = getattr(sys.modules.get(OPENLLMETRY_LITELLM_MODULE), "LiteLLMInstrumentor", None)
+    instance = getattr(cls, "_instance", None)
     return instance is not None and instance.is_instrumented_by_opentelemetry
 
 
@@ -81,8 +90,8 @@ def openai_agents_step() -> Optional[str]:
     if _settings.distribution_version(OPENAI_DIST) is None:
         warn_once(
             "openai_agents openai",
-            "OpenAI Agents: model calls made through the OpenAI client have no spans unless %s is installed; "
-            "AgentCore Evaluations cannot score traces with those calls",
+            "OpenAI Agents: if you use OpenAI-client models, install %s; without it those model calls have no spans "
+            "and AgentCore Evaluations cannot score traces with them",
             OPENAI_DIST,
         )
     return INSTRUMENTED
@@ -93,12 +102,11 @@ def openai_agents_step() -> Optional[str]:
 def model_calls_step() -> Optional[str]:
     """The ``litellm/any-llm model calls`` post step: who records those model calls, or None while the upstream
     instrumentor is not instrumenting. Registers the plugin's processor at most once per process; with OpenLLMetry's
-    LiteLLM instrumentation installed, the processor leaves LiteLLM calls to it."""
+    LiteLLM instrumentation instrumenting, the processor leaves LiteLLM calls to it (checked per call)."""
     global _processor  # pylint: disable=global-statement
     if not upstream_instrumented():
         return None
-    skip_litellm = _settings.distribution_version(OPENLLMETRY_LITELLM_DIST) is not None
-    recording = PLUGIN_BUT_LITELLM if skip_litellm else PLUGIN
+    recording = PLUGIN_BUT_LITELLM if openllmetry_litellm_instrumenting() else PLUGIN
     if _processor is not None:
         return OFF_UNREADABLE if _processor.off else recording
     try:
@@ -110,5 +118,5 @@ def model_calls_step() -> Optional[str]:
         warn_unreadable()
         return OFF_UNREADABLE
     # Imported only now: it imports `agents` and util-genai, which the upstream instrumentation has imported.
-    _processor = importlib.import_module(_GENERATION_MODULE).register(upstream_invocations, skip_litellm)
+    _processor = importlib.import_module(_GENERATION_MODULE).register(upstream_invocations)
     return recording

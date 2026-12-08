@@ -11,9 +11,9 @@ from plugins.opentelemetry.cloudwatch.genai import _pipeline
 from plugins.opentelemetry.cloudwatch.genai import openai_agents as oa
 
 OPENAI_WARNING = (
-    "CW-PLUGIN genai: OpenAI Agents: model calls made through the OpenAI client have no spans unless "
-    "opentelemetry-instrumentation-genai-openai is installed; AgentCore Evaluations cannot score traces with those "
-    "calls"
+    "CW-PLUGIN genai: OpenAI Agents: if you use OpenAI-client models, install "
+    "opentelemetry-instrumentation-genai-openai; without it those model calls have no spans and AgentCore "
+    "Evaluations cannot score traces with them"
 )
 UNREADABLE_WARNING = (
     "CW-PLUGIN genai: OpenAI Agents: cannot check whether opentelemetry-instrumentation-genai-openai-agents handles "

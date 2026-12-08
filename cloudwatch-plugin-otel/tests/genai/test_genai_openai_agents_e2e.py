@@ -90,7 +90,7 @@ def test_the_summary_line_and_the_one_warning(child_run):
     assert "Failed to detach context" not in stderr  # each chat span ends in the context it started in
     plugin_lines = [line for line in stderr.splitlines() if "CW-PLUGIN genai: " in line]
     (warning,) = [line for line in plugin_lines if " WARNING " in line]
-    assert "unless opentelemetry-instrumentation-genai-openai is installed" in warning  # this env does not have it
+    assert "install opentelemetry-instrumentation-genai-openai;" in warning  # this env does not have it
     (summary,) = [line for line in plugin_lines if " INFO " in line]
     parts = summary_parts(summary[summary.index("CW-PLUGIN genai: ") :])
     assert parts == {

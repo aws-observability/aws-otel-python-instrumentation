@@ -70,7 +70,7 @@ Supported:
   the Responses API, which `AnyLLMModel` uses when the provider supports it), the plugin records the model calls
   itself, as `chat` spans under the instrumentation scope `cloudwatch.plugin.otel.genai.openai_agents`. AgentCore
   Evaluations does not read spans under that scope, so it cannot evaluate these model calls. If
-  `opentelemetry-instrumentation-litellm` is installed, the plugin leaves `LitellmModel` calls to it.
+  `opentelemetry-instrumentation-litellm` is instrumenting, the plugin leaves `LitellmModel` calls to it.
 - Strands Agents, with no extra install: Strands emits its own spans, and the plugin adds the session and agent
   identity. Any process with `strands-agents` installed is treated as a Strands agent; set
   `CW_PLUGIN_GENAI_ENABLED=false` if it isn't one.

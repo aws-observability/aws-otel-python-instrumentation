@@ -4,9 +4,16 @@
 driven by hand (the SDK's own call path runs in test_genai_openai_agents_e2e.py)."""
 import json
 import logging
+import sys
 
 import pytest
-from genai_helpers import OLD, FakeOpenAIAgentsInstrumentor, messages
+from genai_helpers import (
+    OLD,
+    FakeLiteLLMInstrumentor,
+    FakeOpenAIAgentsInstrumentor,
+    fake_openllmetry_litellm_module,
+    messages,
+)
 from plugins.opentelemetry.cloudwatch.genai import openai_agents as oa
 from plugins.opentelemetry.cloudwatch.version import __version__
 
@@ -60,15 +67,16 @@ def _generation(model="bedrock/fake-model", impl="litellm", **config):
 
 
 @pytest.fixture
-def make_processor(span_exporter, openai_agents_active, installed, monkeypatch):
+def make_processor(span_exporter, openai_agents_active, monkeypatch):
     """Registers the processor through the step, with util-genai capturing content or not, and OpenLLMetry's LiteLLM
-    instrumentation installed or not."""
+    instrumentor instrumenting or not."""
 
     def make(capture=True, openllmetry=False):
         if capture:
             monkeypatch.setenv(OLD, "SPAN_ONLY")
         if openllmetry:
-            installed[oa.OPENLLMETRY_LITELLM_DIST] = "0.47.0"
+            monkeypatch.setitem(sys.modules, oa.OPENLLMETRY_LITELLM_MODULE, fake_openllmetry_litellm_module())
+            FakeLiteLLMInstrumentor().instrument()
         added = []
         monkeypatch.setattr(gen, "add_trace_processor", added.append)
         assert oa.model_calls_step() == (oa.PLUGIN_BUT_LITELLM if openllmetry else oa.PLUGIN)
@@ -148,6 +156,31 @@ def test_with_openllmetry_litellm_only_any_llm_calls_are_recorded(make_processor
 
     (span,) = _chat_spans(span_exporter)
     assert span.attributes["gen_ai.request.model"] == "anthropic/claude"
+
+
+def test_openllmetry_litellm_loaded_but_not_instrumenting_leaves_litellm_calls_to_the_plugin(
+    make_processor, span_exporter, monkeypatch
+):
+    """Installed but disabled (or failing to import, or pulled in by ``traceloop-sdk``), it records nothing."""
+    monkeypatch.setitem(sys.modules, oa.OPENLLMETRY_LITELLM_MODULE, fake_openllmetry_litellm_module())
+    processor = make_processor()
+    _call(processor, FakeSpan(_generation("bedrock/fake-model", "litellm")))
+
+    (span,) = _chat_spans(span_exporter)
+    assert span.attributes["gen_ai.request.model"] == "bedrock/fake-model"
+
+
+def test_openllmetry_litellm_is_checked_per_call(make_processor, span_exporter, monkeypatch):
+    """Instrumenting after the plugin registered: LiteLLM calls go to it; uninstrumented again: back to the plugin."""
+    monkeypatch.setitem(sys.modules, oa.OPENLLMETRY_LITELLM_MODULE, fake_openllmetry_litellm_module())
+    processor = make_processor()
+    FakeLiteLLMInstrumentor().instrument()
+    _call(processor, FakeSpan(_generation("bedrock/first", "litellm")))
+    FakeLiteLLMInstrumentor().uninstrument()
+    _call(processor, FakeSpan(_generation("bedrock/second", "litellm")))
+
+    (span,) = _chat_spans(span_exporter)
+    assert span.attributes["gen_ai.request.model"] == "bedrock/second"
 
 
 def test_an_upstream_uninstrumenting_meanwhile_does_not_turn_the_port_off(make_processor, span_exporter, caplog):

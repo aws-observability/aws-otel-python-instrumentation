@@ -103,8 +103,33 @@ def fake_openai_agents_module():
     return module
 
 
+class FakeLiteLLMInstrumentor(BaseInstrumentor):
+    """Stands in for OpenLLMetry's ``LiteLLMInstrumentor`` (``opentelemetry-instrumentation-litellm``)."""
+
+    def instrumentation_dependencies(self):
+        return ()
+
+    def _instrument(self, **kwargs):
+        pass
+
+    def _uninstrument(self, **kwargs):
+        pass
+
+
+def fake_openllmetry_litellm_module():
+    """A stand-in for ``opentelemetry.instrumentation.litellm``."""
+    module = types.ModuleType("opentelemetry.instrumentation.litellm")
+    module.LiteLLMInstrumentor = FakeLiteLLMInstrumentor
+    return module
+
+
 # BaseInstrumentor subclasses are per-class singletons, so each test starts and ends with them uninstrumented.
-FAKE_INSTRUMENTORS = (FakeLangChainInstrumentor, FakeLlamaIndexInstrumentor, FakeOpenAIAgentsInstrumentor)
+FAKE_INSTRUMENTORS = (
+    FakeLangChainInstrumentor,
+    FakeLlamaIndexInstrumentor,
+    FakeOpenAIAgentsInstrumentor,
+    FakeLiteLLMInstrumentor,
+)
 
 
 def plugin_records(caplog, level=None):

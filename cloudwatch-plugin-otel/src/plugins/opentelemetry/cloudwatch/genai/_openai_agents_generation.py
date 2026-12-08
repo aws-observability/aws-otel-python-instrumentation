@@ -27,7 +27,11 @@ from typing import Any, Callable, List, Optional, Tuple
 from agents.tracing import Span, Trace, TracingProcessor, add_trace_processor
 from agents.tracing.span_data import GenerationSpanData
 from plugins.opentelemetry.cloudwatch.genai._settings import get_logger
-from plugins.opentelemetry.cloudwatch.genai.openai_agents import upstream_instrumented, warn_unreadable
+from plugins.opentelemetry.cloudwatch.genai.openai_agents import (
+    openllmetry_litellm_instrumenting,
+    upstream_instrumented,
+    warn_unreadable,
+)
 from plugins.opentelemetry.cloudwatch.version import __version__
 
 from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
@@ -207,18 +211,12 @@ class GenerationSpanProcessor(TracingProcessor):
 
     ``upstream_invocations`` returns the upstream processor's in-flight invocations, None while it is not
     instrumenting (then nothing is recorded), or raises LookupError when they cannot be read: the plugin then stops
-    recording for the process, after one warning, rather than risk a second span per model call. With
-    ``skip_litellm`` (OpenLLMetry's LiteLLM instrumentation installed), LiteLLM calls are left to it."""
+    recording for the process, after one warning, rather than risk a second span per model call. LiteLLM calls
+    are left to OpenLLMetry's LiteLLM instrumentation while it is instrumenting (checked per call)."""
 
-    def __init__(
-        self,
-        handler: TelemetryHandler,
-        upstream_invocations: Callable[[], Optional[Mapping]],
-        skip_litellm: bool = False,
-    ) -> None:
+    def __init__(self, handler: TelemetryHandler, upstream_invocations: Callable[[], Optional[Mapping]]) -> None:
         self._handler = handler
         self._upstream_invocations = upstream_invocations
-        self._model_impls = MODEL_IMPLS - {"litellm"} if skip_litellm else MODEL_IMPLS
         # SDK span -> its invocation, until the span ends; as the upstream processor keeps them.
         self._invocations: "weakref.WeakKeyDictionary[Span[Any], InferenceInvocation]" = weakref.WeakKeyDictionary()
         self.off = False
@@ -234,7 +232,8 @@ class GenerationSpanProcessor(TracingProcessor):
         if self.off or not isinstance(data, GenerationSpanData):
             return
         model_config = data.model_config if isinstance(data.model_config, Mapping) else {}
-        if model_config.get("model_impl") not in self._model_impls:
+        model_impl = model_config.get("model_impl")
+        if model_impl not in MODEL_IMPLS or (model_impl == "litellm" and openllmetry_litellm_instrumenting()):
             return
         try:
             upstream = self._upstream_invocations()
@@ -278,7 +277,7 @@ class GenerationSpanProcessor(TracingProcessor):
         pass
 
 
-def register(upstream_invocations: Callable[[], Optional[Mapping]], skip_litellm: bool) -> GenerationSpanProcessor:
+def register(upstream_invocations: Callable[[], Optional[Mapping]]) -> GenerationSpanProcessor:
     """Builds the processor, with a util-genai handler on the global providers (as the loader instruments), and adds
     it with the SDK's public ``add_trace_processor``, after the upstream one."""
     handler = TelemetryHandler(
@@ -286,6 +285,6 @@ def register(upstream_invocations: Callable[[], Optional[Mapping]], skip_litellm
         instrumentation_scope_name=SCOPE_NAME,
         instrumentation_scope_version=__version__,
     )
-    processor = GenerationSpanProcessor(handler, upstream_invocations, skip_litellm)
+    processor = GenerationSpanProcessor(handler, upstream_invocations)
     add_trace_processor(processor)
     return processor
