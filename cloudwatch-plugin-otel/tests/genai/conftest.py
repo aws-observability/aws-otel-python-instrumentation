@@ -5,10 +5,18 @@ import os
 import sys
 
 import pytest
-from genai_helpers import FAKE_INSTRUMENTORS, GENAI_ENV, FakeLangChainInstrumentor, fake_upstream_module
+from genai_helpers import (
+    FAKE_INSTRUMENTORS,
+    GENAI_ENV,
+    FakeLangChainInstrumentor,
+    FakeLlamaIndexInstrumentor,
+    fake_llama_index_module,
+    fake_upstream_module,
+)
 from plugins.opentelemetry.cloudwatch import _auto_instrumentation
-from plugins.opentelemetry.cloudwatch.genai import _settings, content_capture
+from plugins.opentelemetry.cloudwatch.genai import _pipeline, _settings, content_capture
 from plugins.opentelemetry.cloudwatch.genai import langchain as lc
+from plugins.opentelemetry.cloudwatch.genai import llama_index as li
 
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -30,6 +38,10 @@ def _uninstrument_all():
     classes = list(FAKE_INSTRUMENTORS)
     real = _real_langchain_instrumentor()
     if real is not None:
+        classes.append(real)
+    # Only a test that imported the real LlamaIndex instrumentor can have started it (importing it is slow).
+    real = getattr(sys.modules.get(li.UPSTREAM_MODULE), "LlamaIndexInstrumentor", None)
+    if real is not None and real not in classes:
         classes.append(real)
     for cls in classes:
         instrumentor = cls()
@@ -69,6 +81,29 @@ def clean_genai_state():
     os.environ.update(saved_env)
 
 
+# The distributions the gate and the LlamaIndex step look up.
+FRAMEWORK_DISTS = (_pipeline.STRANDS_DIST, li.CORE_DIST, li.UPSTREAM_DIST, *li.PROVIDER_DISTS)
+
+
+@pytest.fixture(autouse=True)
+def installed():
+    """``{distribution: version}`` that ``_settings.distribution_version`` reports. FRAMEWORK_DISTS start as not
+    installed, so in-process tests see no Strands or LlamaIndex whatever this env installs; the others are looked
+    up for real. (Not through ``monkeypatch``: requesting it here would change when every test's monkeypatch is
+    undone, which a nested-client test relies on.)"""
+    versions = {}
+    real = _settings.distribution_version
+
+    def distribution_version(name):
+        if name in versions:
+            return versions[name]
+        return None if name in FRAMEWORK_DISTS else real(name)
+
+    _settings.distribution_version = distribution_version
+    yield versions
+    _settings.distribution_version = real
+
+
 @pytest.fixture
 def span_exporter():
     """A fresh SDK TracerProvider, set globally, with an in-memory exporter."""
@@ -87,3 +122,10 @@ def genai_active(monkeypatch):
     """A bridged GenAI instrumentation is active: the (fake) LangChain instrumentor is instrumenting."""
     monkeypatch.setitem(sys.modules, lc.UPSTREAM_MODULE, fake_upstream_module())
     FakeLangChainInstrumentor().instrument(skip_dep_check=True)
+
+
+@pytest.fixture
+def llama_index_active(monkeypatch):
+    """The (fake) upstream LlamaIndex instrumentor is instrumenting."""
+    monkeypatch.setitem(sys.modules, li.UPSTREAM_MODULE, fake_llama_index_module())
+    FakeLlamaIndexInstrumentor().instrument()
