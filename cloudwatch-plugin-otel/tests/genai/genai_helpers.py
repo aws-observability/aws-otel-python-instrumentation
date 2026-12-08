@@ -22,11 +22,15 @@ GENAI_ENV = (
     "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
     "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT",
     "OTEL_PYTHON_LOG_LEVEL",
+    "OTEL_RESOURCE_ATTRIBUTES",
+    "AGENTCORE_RUNTIME_URL",
 )
 
 OLD = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
 NEW = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT"
 PLUGIN_DIST = "cloudwatch-plugin-otel"
+# The session.id, demotion and resource steps, with an SDK TracerProvider and an active LangChain instrumentor.
+EVALUABLE = {"session.id": "on", "nested chat demotion": "on", "agent identity": "service.type"}
 HERE = Path(__file__).parent
 
 
@@ -55,8 +59,28 @@ def fake_upstream_module(cls=None):
     return module
 
 
+class FakeLlamaIndexInstrumentor(BaseInstrumentor):
+    """Stands in for the upstream LlamaIndex instrumentor."""
+
+    def instrumentation_dependencies(self):
+        return ()
+
+    def _instrument(self, **kwargs):
+        pass
+
+    def _uninstrument(self, **kwargs):
+        pass
+
+
+def fake_llama_index_module():
+    """A stand-in for ``opentelemetry.instrumentation.genai.llama_index``."""
+    module = types.ModuleType("opentelemetry.instrumentation.genai.llama_index")
+    module.LlamaIndexInstrumentor = FakeLlamaIndexInstrumentor
+    return module
+
+
 # BaseInstrumentor subclasses are per-class singletons, so each test starts and ends with them uninstrumented.
-FAKE_INSTRUMENTORS = (FakeLangChainInstrumentor,)
+FAKE_INSTRUMENTORS = (FakeLangChainInstrumentor, FakeLlamaIndexInstrumentor)
 
 
 def plugin_records(caplog, level=None):
