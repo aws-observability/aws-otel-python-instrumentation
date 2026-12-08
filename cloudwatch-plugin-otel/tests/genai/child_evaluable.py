@@ -30,7 +30,7 @@ from opentelemetry.trace import SpanKind
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `-I` leaves this directory off sys.path
 
-from child_e2e import _restrict_entry_points  # noqa: E402  pylint: disable=wrong-import-position
+from child_e2e import _restrict_entry_points, hide_frameworks  # noqa: E402  pylint: disable=wrong-import-position
 
 MODEL = "fake-chat-model"
 BEDROCK_MODEL_ID = "amazon.nova-lite-v1:0"
@@ -129,6 +129,7 @@ def main():
     logger_provider = LoggerProvider(resource=provider.resource)
     _logs.set_logger_provider(logger_provider)
 
+    hide_frameworks("strands")
     _restrict_entry_points(("langchain", "botocore"))
     _load._load_instrumentors(DefaultDistro())
 
