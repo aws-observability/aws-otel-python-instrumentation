@@ -6,7 +6,7 @@ of other distros: it changes nothing that is already in place."""
 
 from typing import Optional
 
-from plugins.opentelemetry.cloudwatch.genai import _settings, langchain, llama_index
+from plugins.opentelemetry.cloudwatch.genai import _settings, langchain, llama_index, openai_agents
 from plugins.opentelemetry.cloudwatch.genai._settings import debug_once
 
 from opentelemetry import trace
@@ -26,7 +26,12 @@ def _strands_installed() -> bool:
 
 # Whether each bridged integration is in use. An instrumentor-based one is in use while its instrumentor singleton
 # is instrumenting, however it was started (the loader or the plugin).
-INTEGRATIONS = (langchain.upstream_instrumented, llama_index.upstream_instrumented, _strands_installed)
+INTEGRATIONS = (
+    langchain.upstream_instrumented,
+    llama_index.upstream_instrumented,
+    openai_agents.upstream_instrumented,
+    _strands_installed,
+)
 
 
 def genai_instrumentation_active() -> bool:

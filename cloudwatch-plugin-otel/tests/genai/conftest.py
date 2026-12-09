@@ -10,13 +10,16 @@ from genai_helpers import (
     GENAI_ENV,
     FakeLangChainInstrumentor,
     FakeLlamaIndexInstrumentor,
+    FakeOpenAIAgentsInstrumentor,
     fake_llama_index_module,
+    fake_openai_agents_module,
     fake_upstream_module,
 )
 from plugins.opentelemetry.cloudwatch import _auto_instrumentation
 from plugins.opentelemetry.cloudwatch.genai import _pipeline, _settings, content_capture
 from plugins.opentelemetry.cloudwatch.genai import langchain as lc
 from plugins.opentelemetry.cloudwatch.genai import llama_index as li
+from plugins.opentelemetry.cloudwatch.genai import openai_agents as oa
 
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -39,10 +42,15 @@ def _uninstrument_all():
     real = _real_langchain_instrumentor()
     if real is not None:
         classes.append(real)
-    # Only a test that imported the real LlamaIndex instrumentor can have started it (importing it is slow).
-    real = getattr(sys.modules.get(li.UPSTREAM_MODULE), "LlamaIndexInstrumentor", None)
-    if real is not None and real not in classes:
-        classes.append(real)
+    # Only a test that imported the real LlamaIndex or OpenAI Agents instrumentor can have started it (importing
+    # them is slow).
+    for module, name in (
+        (li.UPSTREAM_MODULE, "LlamaIndexInstrumentor"),
+        (oa.UPSTREAM_MODULE, "OpenAIAgentsInstrumentor"),
+    ):
+        real = getattr(sys.modules.get(module), name, None)
+        if real is not None and real not in classes:
+            classes.append(real)
     for cls in classes:
         instrumentor = cls()
         if instrumentor.is_instrumented_by_opentelemetry:
@@ -54,6 +62,7 @@ def reset_plugin_state():
     _settings._warned.clear()
     _settings._debugged.clear()
     content_capture._unpatch()
+    oa._processor = None
 
 
 @pytest.fixture(autouse=True)
@@ -81,16 +90,22 @@ def clean_genai_state():
     os.environ.update(saved_env)
 
 
-# The distributions the gate and the LlamaIndex step look up.
-FRAMEWORK_DISTS = (_pipeline.STRANDS_DIST, li.CORE_DIST, li.UPSTREAM_DIST, *li.PROVIDER_DISTS)
+# The distributions the gate and the LlamaIndex and OpenAI Agents steps look up.
+FRAMEWORK_DISTS = (
+    _pipeline.STRANDS_DIST,
+    li.CORE_DIST,
+    li.UPSTREAM_DIST,
+    *li.PROVIDER_DISTS,
+    oa.OPENAI_DIST,
+)
 
 
 @pytest.fixture(autouse=True)
 def installed():
     """``{distribution: version}`` that ``_settings.distribution_version`` reports. FRAMEWORK_DISTS start as not
-    installed, so in-process tests see no Strands or LlamaIndex whatever this env installs; the others are looked
-    up for real. (Not through ``monkeypatch``: requesting it here would change when every test's monkeypatch is
-    undone, which a nested-client test relies on.)"""
+    installed, so in-process tests see no Strands, LlamaIndex or OpenAI provider instrumentation whatever this env
+    installs; the others are looked up for real. (Not through ``monkeypatch``: requesting it here would change when
+    every test's monkeypatch is undone, which a nested-client test relies on.)"""
     versions = {}
     real = _settings.distribution_version
 
@@ -122,6 +137,13 @@ def genai_active(monkeypatch):
     """A bridged GenAI instrumentation is active: the (fake) LangChain instrumentor is instrumenting."""
     monkeypatch.setitem(sys.modules, lc.UPSTREAM_MODULE, fake_upstream_module())
     FakeLangChainInstrumentor().instrument(skip_dep_check=True)
+
+
+@pytest.fixture
+def openai_agents_active(monkeypatch):
+    """The (fake) upstream OpenAI Agents instrumentor is instrumenting."""
+    monkeypatch.setitem(sys.modules, oa.UPSTREAM_MODULE, fake_openai_agents_module())
+    FakeOpenAIAgentsInstrumentor().instrument()
 
 
 @pytest.fixture

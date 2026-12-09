@@ -40,6 +40,8 @@ _POST_STEPS = [
     ("langchain", _lazy("langchain", "langchain_step")),
     ("llama_index", _lazy("llama_index", "llama_index_step")),
     ("strands", _lazy("_pipeline", "strands_step")),
+    ("openai_agents", _lazy("openai_agents", "openai_agents_step")),
+    ("litellm/any-llm model calls", _lazy("openai_agents", "model_calls_step")),
     ("session.id", _lazy("session", "session_step")),
     ("nested chat demotion", _lazy("nested_client", "nested_client_step")),
     ("agent identity", _lazy("resource", "agent_identity_step")),

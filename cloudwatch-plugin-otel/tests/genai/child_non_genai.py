@@ -3,9 +3,9 @@
 """Child process for test_genai_gating.py; not a test module.
 
 Usage: ``python -I child_non_genai.py``. An app with no GenAI framework: LangChain and Strands are hidden (in an
-env that has neither, that changes nothing), and no LlamaIndex instrumentor is loaded. Runs the real loader with
-this package's hooks and the ``requests`` instrumentor, and prints on stdout, as JSON, what the hooks could have
-changed.
+env that has neither, that changes nothing), and no LlamaIndex or OpenAI Agents instrumentor is loaded. Runs the
+real loader with this package's hooks and the ``requests`` instrumentor, and prints on stdout, as JSON, what the
+hooks could have changed.
 """
 import json
 import logging
@@ -63,7 +63,7 @@ def main():
     report = {
         "before": before,
         "after": _state(provider, logger_provider),
-        "imported": sorted(name for name in ("strands", "llama_index") if name in sys.modules),
+        "imported": sorted(name for name in ("strands", "llama_index", "agents", "litellm") if name in sys.modules),
         "records": [r for r in collector.records if r["name"].startswith("plugins.")],
     }
     print(json.dumps(report))

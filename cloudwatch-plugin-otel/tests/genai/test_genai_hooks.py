@@ -242,6 +242,8 @@ def test_step_lists():
         "langchain",
         "llama_index",
         "strands",
+        "openai_agents",
+        "litellm/any-llm model calls",
         "session.id",
         "nested chat demotion",
         "agent identity",
