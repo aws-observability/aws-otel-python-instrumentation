@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import types
+import weakref
 from pathlib import Path
 
 import pytest
@@ -79,8 +80,56 @@ def fake_llama_index_module():
     return module
 
 
+class FakeOpenAIAgentsInstrumentor(BaseInstrumentor):
+    """Stands in for the upstream OpenAI Agents instrumentor, with the private state the plugin reads: the processor
+    on the instance, and its WeakKeyDictionary of in-flight invocations."""
+
+    _processor = None
+
+    def instrumentation_dependencies(self):
+        return ()
+
+    def _instrument(self, **kwargs):
+        self._processor = types.SimpleNamespace(_invocations=weakref.WeakKeyDictionary())
+
+    def _uninstrument(self, **kwargs):
+        self._processor = None
+
+
+def fake_openai_agents_module():
+    """A stand-in for ``opentelemetry.instrumentation.genai.openai_agents``."""
+    module = types.ModuleType("opentelemetry.instrumentation.genai.openai_agents")
+    module.OpenAIAgentsInstrumentor = FakeOpenAIAgentsInstrumentor
+    return module
+
+
+class FakeLiteLLMInstrumentor(BaseInstrumentor):
+    """Stands in for OpenLLMetry's ``LiteLLMInstrumentor`` (``opentelemetry-instrumentation-litellm``)."""
+
+    def instrumentation_dependencies(self):
+        return ()
+
+    def _instrument(self, **kwargs):
+        pass
+
+    def _uninstrument(self, **kwargs):
+        pass
+
+
+def fake_openllmetry_litellm_module():
+    """A stand-in for ``opentelemetry.instrumentation.litellm``."""
+    module = types.ModuleType("opentelemetry.instrumentation.litellm")
+    module.LiteLLMInstrumentor = FakeLiteLLMInstrumentor
+    return module
+
+
 # BaseInstrumentor subclasses are per-class singletons, so each test starts and ends with them uninstrumented.
-FAKE_INSTRUMENTORS = (FakeLangChainInstrumentor, FakeLlamaIndexInstrumentor)
+FAKE_INSTRUMENTORS = (
+    FakeLangChainInstrumentor,
+    FakeLlamaIndexInstrumentor,
+    FakeOpenAIAgentsInstrumentor,
+    FakeLiteLLMInstrumentor,
+)
 
 
 def plugin_records(caplog, level=None):
@@ -129,8 +178,9 @@ def write_stub_dist(directory, name, version, entry_points="", module_name=None,
 
 
 def child_env(**extra):
-    """The parent's env without any OTEL_* or GenAI switch, plus ``extra``: children start from a known state."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_") and k not in GENAI_ENV}
+    """The parent's env without any OTEL_* or GenAI switch, or OpenAI key, plus ``extra``: children start from a
+    known state."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("OTEL_", "OPENAI_")) and k not in GENAI_ENV}
     env.update(extra)
     return env
 
