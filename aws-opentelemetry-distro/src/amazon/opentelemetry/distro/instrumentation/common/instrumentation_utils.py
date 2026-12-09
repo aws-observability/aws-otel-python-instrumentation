@@ -3,6 +3,7 @@
 
 import json
 import logging
+import math
 import threading
 from base64 import b64encode
 from contextvars import Token
@@ -147,6 +148,23 @@ def get_value(source: Any, name: str) -> Any:
     return source.get(name) if isinstance(source, Mapping) else getattr(source, name, None)
 
 
+def _non_finite_float_as_string(value: Any) -> Any:
+    # JSON has no NaN or Infinity: write them as strings, as OpenTelemetry encodes them in AnyValue maps and arrays
+    # https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/common/README.md
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    return value
+
+
+def _non_finite_floats_as_strings(value: Any) -> Any:
+    # value with every NaN and Infinity in its dicts, lists and tuples written as strings
+    if isinstance(value, dict):
+        return {k: _non_finite_floats_as_strings(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_non_finite_floats_as_strings(item) for item in value]
+    return _non_finite_float_as_string(value)
+
+
 def serialize_to_json_string(value: Any, max_depth: int = 10) -> str:
     # Values nested deeper than max_depth are replaced with "..."; pass sys.maxsize for no practical limit.
     json_safe_types = (str, int, float, bool, bytes, dict, list, tuple, type(None))
@@ -158,10 +176,10 @@ def serialize_to_json_string(value: Any, max_depth: int = 10) -> str:
             return {k: _sanitize(v, depth - 1) for k, v in obj.items() if isinstance(v, json_safe_types)}
         if isinstance(obj, (list, tuple)):
             return [_sanitize(item, depth - 1) for item in obj if isinstance(item, json_safe_types)]
-        return obj
+        return _non_finite_float_as_string(obj)
 
     try:
-        return json.dumps(_sanitize(value, max_depth), default=lambda o: b64encode(o).decode())
+        return json.dumps(_sanitize(value, max_depth), default=lambda o: b64encode(o).decode(), allow_nan=False)
     except (TypeError, ValueError):
         return str(value)
     except RecursionError:
@@ -175,8 +193,11 @@ def to_tool_attribute_value(value: Any) -> Union[str, int, float, bool, bytes, N
     if isinstance(value, (bool, str, bytes, int, float)):
         return value
     try:
-        return json.dumps(value, separators=(",", ":"), cls=_JsonEncoder)
-    except (TypeError, ValueError):
+        return json.dumps(
+            _non_finite_floats_as_strings(value), separators=(",", ":"), cls=_JsonEncoder, allow_nan=False
+        )
+    except (TypeError, ValueError, RecursionError):
+        # RecursionError: a value that contains itself
         return str(value)
 
 

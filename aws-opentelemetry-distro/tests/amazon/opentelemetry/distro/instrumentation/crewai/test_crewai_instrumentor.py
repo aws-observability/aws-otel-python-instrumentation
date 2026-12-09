@@ -1206,7 +1206,7 @@ class TestCrewAIInstrumentor(TestCase):
             if "description" in function:
                 definition["description"] = function["description"]
             if with_parameters:
-                definition["parameters"] = function["parameters"]
+                definition["parameters"] = self._non_finite_as_strings(function["parameters"])
             definitions.append(definition)
         return definitions
 
@@ -2556,17 +2556,19 @@ class TestCrewAIInstrumentor(TestCase):
                     "type": "function",
                     "name": expected_names[index],
                     "description": sent_tool_defs[0][index]["description"],
-                    "parameters": kickoff_tool.args_schema.model_json_schema(),
+                    "parameters": self._non_finite_as_strings(kickoff_tool.args_schema.model_json_schema()),
                 }
             )
+        cap_order_budget_schema = sent_tool_defs[0][tools.index(cap_order_budget)]["parameters"]
+        self.assertEqual(float("inf"), cap_order_budget_schema["properties"]["limit"]["default"])
         self._assert_tool_definitions(crew_span, expected_definitions)
         self._assert_tool_definitions(agent_span, expected_definitions)
         chat_spans = self._spans(f"chat {model_id}")
         self.assertEqual(len(chat_spans), len(sent_tool_defs))
         self.assertEqual(len(llm_events), len(sent_tool_defs))
         for index, chat_span in enumerate(chat_spans):
-            # The tools as sent, including cap_order_budget's inf default
-            self._assert_tool_definitions(chat_span, sent_tool_defs[index])
+            # The tools as sent, with cap_order_budget's inf default written as "Infinity"
+            self._assert_tool_definitions(chat_span, self._non_finite_as_strings(sent_tool_defs[index]))
 
         self._assert_span_attributes(
             spans,
@@ -2739,9 +2741,27 @@ class TestCrewAIInstrumentor(TestCase):
     def _assert_tool_definitions(self, span: ReadableSpan, expected: list) -> None:
         self.assertIsNotNone(span)
         self.assertIn(GEN_AI_TOOL_DEFINITIONS, span.attributes)
-        definitions = json.loads(span.attributes[GEN_AI_TOOL_DEFINITIONS])
+        # Strict JSON: json.loads would otherwise accept Infinity and NaN
+        definitions = json.loads(span.attributes[GEN_AI_TOOL_DEFINITIONS], parse_constant=self._reject_json_constant)
         validate_otel_genai_schema(definitions, "gen-ai-tool-definitions")
         self.assertEqual(definitions, expected)
+
+    @staticmethod
+    def _reject_json_constant(constant: str) -> None:
+        raise ValueError(f"{constant} is not valid JSON")
+
+    @staticmethod
+    def _non_finite_as_strings(value: Any) -> Any:
+        # value with inf and nan written as "Infinity", "-Infinity" and "NaN", as span JSON holds them
+        if isinstance(value, dict):
+            return {k: TestCrewAIInstrumentor._non_finite_as_strings(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [TestCrewAIInstrumentor._non_finite_as_strings(item) for item in value]
+        if isinstance(value, float) and value != value:
+            return "NaN"
+        if value in (float("inf"), float("-inf")):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
 
     def _find_span(self, name_contains: str) -> Optional[ReadableSpan]:
         return next((s for s in self.span_exporter.get_finished_spans() if name_contains in s.name), None)
