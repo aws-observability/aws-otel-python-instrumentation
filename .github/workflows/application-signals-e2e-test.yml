@@ -118,12 +118,24 @@ jobs:
       cpu-architecture: 'x86_64'
       staging-wheel-name: ${{ inputs.staging-wheel-name }}
 
+  default-py315-amd64:
+    needs: [ upload-main-build ]
+    uses: aws-observability/aws-application-signals-test-framework/.github/workflows/python-ec2-default-test.yml@main
+    secrets: inherit
+    with:
+      runs-on: '["codebuild-adot-python-runner-${{ github.run_id }}-${{ github.run_attempt }}", "image:ubuntu-8.0", "instance-size:large"]'
+      aws-region: us-east-1
+      caller-workflow-name: 'main-build'
+      python-version: '3.15'
+      cpu-architecture: 'x86_64'
+      staging-wheel-name: ${{ inputs.staging-wheel-name }}
+
   adot-di:
     needs: [ upload-main-build ]
     strategy:
       fail-fast: false
       matrix:
-        python-version: [ '3.10', '3.11', '3.12', '3.13', '3.14' ]
+        python-version: [ '3.10', '3.11', '3.12', '3.13', '3.14', '3.15' ]
     uses: aws-observability/aws-application-signals-test-framework/.github/workflows/python-ec2-adot-di-test.yml@main
     secrets: inherit
     with:
@@ -218,12 +230,24 @@ jobs:
       caller-workflow-name: 'main-build'
       python-version: '3.14'
 
+  eks-py315-amd64:
+    needs: eks-setup
+    uses: aws-observability/aws-application-signals-test-framework/.github/workflows/python-eks-shared-cluster-test.yml@main
+    secrets: inherit
+    with:
+      runs-on: '["codebuild-adot-python-runner-${{ github.run_id }}-${{ github.run_attempt }}", "image:ubuntu-8.0", "instance-size:large"]'
+      aws-region: us-east-1
+      test-cluster-name: 'e2e-python-adot-test'
+      adot-image-name: ${{ inputs.adot-image-name }}
+      caller-workflow-name: 'main-build'
+      python-version: '3.15'
+
   # Tear down cluster-wide App Signals state once, after ALL parallel eks-py* jobs finish.
   # always() so a failed version job still triggers teardown; gated on eks-setup success so it never
   # tries to clean up state that was never installed.
   eks-cleanup:
     if: ${{ always() }}
-    needs: [ eks-setup, eks-py310-amd64, eks-py311-amd64, eks-py312-amd64, eks-py313-amd64, eks-py314-amd64 ]
+    needs: [ eks-setup, eks-py310-amd64, eks-py311-amd64, eks-py312-amd64, eks-py313-amd64, eks-py314-amd64, eks-py315-amd64 ]
     uses: aws-observability/aws-application-signals-test-framework/.github/workflows/eks-cleanup-app-signals.yml@main
     secrets: inherit
     with:
@@ -296,7 +320,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: [ '3.10', '3.11', '3.12', '3.13', '3.14' ]
+        python-version: [ '3.10', '3.11', '3.12', '3.13', '3.14', '3.15' ]
     uses: aws-observability/aws-application-signals-test-framework/.github/workflows/python-lambda-test.yml@main
     secrets: inherit
     with:
@@ -310,7 +334,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: [ '3.10', '3.11', '3.12', '3.13', '3.14' ]
+        python-version: [ '3.10', '3.11', '3.12', '3.13', '3.14', '3.15' ]
     uses: aws-observability/aws-application-signals-test-framework/.github/workflows/python-lambda-lite-sdk-test.yml@main
     secrets: inherit
     with:
