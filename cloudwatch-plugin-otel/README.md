@@ -54,26 +54,32 @@ metrics are recorded.
 ## GenAI observability
 
 The plugin bridges OpenTelemetry GenAI instrumentations to the CloudWatch GenAI observability console and
-AgentCore Evaluations.
+AgentCore Evaluations. GenAI features apply under auto-instrumentation (`opentelemetry-instrument`).
 
 Supported:
 
 - LangChain / LangGraph, with the upstream `opentelemetry-instrumentation-genai-langchain`, which you install. It
   works with only `langchain-core` installed.
-
-### Usage
-
-Install the instrumentation alongside the plugin. GenAI features apply under auto-instrumentation
-(`opentelemetry-instrument`).
-
-```shell
-pip install opentelemetry-instrumentation-genai-langchain
-```
+- LlamaIndex, with the upstream `opentelemetry-instrumentation-genai-llama-index` and a provider instrumentation
+  for your model client (Bedrock: `opentelemetry-instrumentation-genai-bedrock`), which you install. The plugin
+  warns if either is missing. With Bedrock Converse streaming, model-call spans lose the request context (a
+  LlamaIndex issue), so use `streaming=False` for evaluable sessions.
+- OpenAI Agents SDK, with the upstream `opentelemetry-instrumentation-genai-openai-agents` and, for models called
+  through the OpenAI client, `opentelemetry-instrumentation-genai-openai`, which you install. The plugin warns if
+  the latter is missing. For `LitellmModel` calls, and `AnyLLMModel` calls that use the chat-completions API (not
+  the Responses API, which `AnyLLMModel` uses when the provider supports it), the plugin records the model calls
+  itself, as `chat` spans under the instrumentation scope `cloudwatch.plugin.otel.genai.openai_agents`. AgentCore
+  Evaluations does not read spans under that scope, so it cannot evaluate these model calls. If
+  `opentelemetry-instrumentation-litellm` is instrumenting, the plugin leaves `LitellmModel` calls to it.
+- Strands Agents, with no extra install: Strands emits its own spans, and the plugin adds the session and agent
+  identity. Any process with `strands-agents` installed is treated as a Strands agent; set
+  `CW_PLUGIN_GENAI_ENABLED=false` if it isn't one.
 
 ### Content capture
 
-`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` controls whether prompts, responses and tool arguments/results
-are recorded:
+For util-genai-based instrumentations (LangChain, LlamaIndex, OpenAI Agents, their provider instrumentations, and
+the plugin's own OpenAI Agents model-call spans), `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` controls
+whether prompts, responses and tool arguments/results are recorded:
 
 | Value | Content is recorded |
 |---|---|
@@ -82,7 +88,32 @@ are recorded:
 | `EVENT_ONLY` | in log events |
 | `SPAN_AND_EVENT` | on span attributes and in log events |
 
-For AgentCore Evaluations, set `true` or `SPAN_ONLY`.
+For AgentCore Evaluations, set `true` or `SPAN_ONLY`. With the OpenAI Agents SDK, content is recorded only while the
+SDK's `trace_include_sensitive_data` is on (the default; `OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA=false` turns it
+off).
+
+Strands records prompts, responses and tool input/output by default, regardless of this variable. Its own setting
+controls that: for example, `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_unredacted_attributes=` redacts all of them.
+
+### Sessions and agent identity
+
+Spans get `session.id` from W3C baggage `session.id` (this needs the `baggage` propagator, on by default). Like any
+baggage, it is also sent to downstream calls. In a server, the session id must arrive with the request: the caller
+sends a `baggage: session.id=<id>` header (AgentCore Runtime does this for you), or your middleware sets the baggage
+before OpenTelemetry's server middleware runs. Set inside a handler, it misses the SERVER span, and AgentCore
+Evaluations then splits the session. Code that starts its own root spans (scripts, workers) can attach it:
+
+```python
+from opentelemetry import baggage, context
+token = context.attach(baggage.set_baggage("session.id", session_id))
+...  # start the spans of this session
+context.detach(token)
+```
+
+Spans and logs get the resource attribute `aws.service.type=gen_ai_agent` (and, on AgentCore Runtime,
+`cloud.resource_id` and `cloud.platform`) unless you set them yourself, for example in `OTEL_RESOURCE_ATTRIBUTES`.
+`cloud.resource_id` assumes the `DEFAULT` runtime endpoint; for another endpoint, set
+`OTEL_RESOURCE_ATTRIBUTES=cloud.resource_id=arn:aws:bedrock-agentcore:<region>:<account>:runtime/<runtime-id>/runtime-endpoint/<endpoint>:<endpoint>`.
 
 ### Settings
 
