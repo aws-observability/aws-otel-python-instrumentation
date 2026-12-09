@@ -32,6 +32,11 @@ module "test-function" {
 
   tracing_mode = var.tracing_mode
 
+  # Use a pre-provisioned execution role when lambda_role_arn is set; otherwise the
+  # module creates the role and attaches the policies below.
+  create_role = var.lambda_role_arn == ""
+  lambda_role = var.lambda_role_arn
+
   attach_policy_statements = true
   policy_statements = {
     s3 = {
@@ -56,11 +61,13 @@ module "api-gateway" {
 }
 
 resource "aws_iam_role_policy_attachment" "hello-lambda-cloudwatch" {
+  count      = var.lambda_role_arn == "" ? 1 : 0
   role       = module.test-function.lambda_function_name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
 resource "aws_iam_role_policy_attachment" "test_xray" {
+  count      = var.lambda_role_arn == "" ? 1 : 0
   role       = module.test-function.lambda_function_name
   policy_arn = "arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess"
 }
