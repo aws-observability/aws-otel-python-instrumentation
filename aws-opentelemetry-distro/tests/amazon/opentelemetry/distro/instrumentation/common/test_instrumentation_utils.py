@@ -176,16 +176,16 @@ class TestInstrumentationUtils(TestCase):
             call_count[0] += 1
             return wrapped_fn(*args, **kwargs)
 
-        try_wrap("json", "dumps", wrapper)
+        self.assertTrue(try_wrap("json", "dumps", wrapper))
         json.dumps({"test": True})
         self.assertEqual(call_count[0], 1)
         try_unwrap(json, "dumps")
 
     def test_try_wrap_nonexistent_module(self):
-        try_wrap("nonexistent_module_xyz_123", "func", lambda *a, **k: None)
+        self.assertFalse(try_wrap("nonexistent_module_xyz_123", "func", lambda *a, **k: None))
 
     def test_try_wrap_with_should_wrap_false(self):
-        try_wrap("json", "dumps", lambda *a, **k: None, should_wrap=lambda: False)
+        self.assertFalse(try_wrap("json", "dumps", lambda *a, **k: None, should_wrap=lambda: False))
 
     def test_serialize_non_serializable(self):
         obj = object()

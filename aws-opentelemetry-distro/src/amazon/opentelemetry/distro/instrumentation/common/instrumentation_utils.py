@@ -240,13 +240,15 @@ def content_to_parts(content: Any) -> list:  # pylint: disable=too-many-branches
 
 def try_wrap(
     module: str, name: str, wrapper: Callable[..., Any], should_wrap: Optional[Callable[..., bool]] = None
-) -> None:
+) -> bool:
     try:
         if should_wrap is not None and not should_wrap():
-            return
+            return False
         wrap_function_wrapper(module, name, wrapper)
+        return True
     except Exception:  # pylint: disable=broad-except
         _logger.debug("Failed to wrap %s.%s, instrumentation may be incomplete", module, name)
+        return False
 
 
 def try_unwrap(module: Any, name: str) -> None:

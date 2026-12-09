@@ -27,13 +27,21 @@ from crewai.events.types.llm_events import LLMCallCompletedEvent, LLMCallFailedE
 from crewai.flow.flow import Flow, start
 from crewai.llms.base_llm import BaseLLM, llm_call_context
 from crewai.tools import tool
+from crewai.utilities.serialization import to_serializable
 from pydantic import BaseModel, ConfigDict, Field, RootModel
 
 from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils import (
     GEN_AI_WORKFLOW_NAME,
     OPERATION_INVOKE_WORKFLOW,
+    try_wrap,
 )
 from amazon.opentelemetry.distro.instrumentation.crewai import CrewAIInstrumentor
+from amazon.opentelemetry.distro.instrumentation.crewai._event_handler import (
+    OpenTelemetryEventHandler,
+    _EmitCallStartedEventWrapper,
+    _llm_call_tools,
+)
+from opentelemetry import trace
 from opentelemetry.instrumentation.threading import ThreadingInstrumentor
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -162,8 +170,6 @@ class TestCrewAIInstrumentor(TestCase):
         request_tools, expected_tool_definitions = self._run_crew_kickoff_test(
             "openai/gpt-4", GenAiProviderNameValues.OPENAI.value, "gpt-4"
         )
-
-        from amazon.opentelemetry.distro.instrumentation.crewai._event_handler import OpenTelemetryEventHandler
 
         attributes = {}
         OpenTelemetryEventHandler._set_llm_request_span_attributes(
@@ -1130,6 +1136,109 @@ class TestCrewAIInstrumentor(TestCase):
         ]
         self.assertCountEqual(tool_call_names, ["tool_a", "tool_b"])
         self._assert_spans_all_ended()
+
+    # Tools as a native provider sends them, with parameters that LLMCallStartedEvent.tools, CrewAI's serialized copy,
+    # can't be decoded from: strings that look like a repr(), containers at its depth limit, and inf
+    RAW_SCHEMA_TOOLS = [
+        {
+            "type": "function",
+            "function": {
+                "name": "tag_order",
+                "description": "Tag an order.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "[x]": {"type": "string"},
+                        "42": {"type": "string"},
+                        "True": {"type": "boolean"},
+                        "limit": {"type": "number", "default": float("inf")},
+                    },
+                    "required": ["[x]", "42", "True"],
+                    "additionalProperties": {
+                        "type": ["string", "null"],
+                        "pattern": "[a-z]+",
+                        "description": "[optional] extra tag",
+                        "default": "[]",
+                        "enum": ["1", "[x]", "'quoted'", None],
+                    },
+                    "dependencies": {"42": ["[x]"]},
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "count_points",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+                    "propertyNames": {"pattern": "^[a-z]+$"},
+                },
+            },
+        },
+    ]
+
+    def _call_native_llm(self, tools: list) -> Optional[ReadableSpan]:
+        class NativeLLM(BaseLLM):
+            def call(
+                self,
+                messages,
+                tools=None,
+                callbacks=None,
+                available_functions=None,
+                from_task=None,
+                from_agent=None,
+                response_model=None,
+            ):
+                with llm_call_context():
+                    self._emit_call_started_event(messages, tools)
+                    self._emit_call_completed_event("Done.", LLMCallType.LLM_CALL, messages=messages)
+                    return "Done."
+
+        NativeLLM(model="native-test", provider="openai").call([{"role": "user", "content": "Hi"}], tools=tools)
+        return self._find_span("chat native-test")
+
+    def _raw_schema_tool_definitions(self, with_parameters: bool) -> list:
+        definitions = []
+        for tool_dict in self.RAW_SCHEMA_TOOLS:
+            function = tool_dict["function"]
+            definition = {"type": "function", "name": function["name"]}
+            if "description" in function:
+                definition["description"] = function["description"]
+            if with_parameters:
+                definition["parameters"] = function["parameters"]
+            definitions.append(definition)
+        return definitions
+
+    def test_chat_span_tool_definitions_are_tools_as_sent(self):
+        # Serializing changes these tools, so matching them means the span didn't use LLMCallStartedEvent.tools
+        self.assertNotEqual(to_serializable(self.RAW_SCHEMA_TOOLS), self.RAW_SCHEMA_TOOLS)
+        chat_span = self._call_native_llm(deepcopy(self.RAW_SCHEMA_TOOLS))
+        self._assert_tool_definitions(chat_span, self._raw_schema_tool_definitions(with_parameters=True))
+        self._assert_spans_all_ended()
+
+    def test_chat_span_tool_definitions_omit_parameters_without_wrapper(self):
+        # Without the wrapper, LLMCallStartedEvent.tools may be a serialized copy: keep only tool names and descriptions
+        self.instrumentor.uninstrument()
+
+        def try_wrap_except_started_event(module, name, wrapper, should_wrap=None):
+            return name != "BaseLLM._emit_call_started_event" and try_wrap(module, name, wrapper, should_wrap)
+
+        with patch(
+            "amazon.opentelemetry.distro.instrumentation.crewai.try_wrap", side_effect=try_wrap_except_started_event
+        ):
+            self.instrumentor.instrument(tracer_provider=self.tracer_provider)
+        self.assertFalse(self.instrumentor._handler.keeps_llm_call_tools)
+
+        chat_span = self._call_native_llm(deepcopy(self.RAW_SCHEMA_TOOLS))
+        self._assert_tool_definitions(chat_span, self._raw_schema_tool_definitions(with_parameters=False))
+        self._assert_spans_all_ended()
+
+    def test_instrument_wraps_emit_call_started_event(self):
+        self.assertTrue(self.instrumentor._handler.keeps_llm_call_tools)
+        self.assertTrue(hasattr(BaseLLM._emit_call_started_event, "__wrapped__"))
+        self.instrumentor.uninstrument()
+        self.assertFalse(hasattr(BaseLLM._emit_call_started_event, "__wrapped__"))
 
     def test_native_tool_failure_does_not_end_agent_span(self):
         @tool
@@ -2455,14 +2564,9 @@ class TestCrewAIInstrumentor(TestCase):
         chat_spans = self._spans(f"chat {model_id}")
         self.assertEqual(len(chat_spans), len(sent_tool_defs))
         self.assertEqual(len(llm_events), len(sent_tool_defs))
-        budget_tool_index = tools.index(cap_order_budget)
         for index, chat_span in enumerate(chat_spans):
-            expected_request = deepcopy(sent_tool_defs[index])
-            budget_parameters = llm_events[index].tools[budget_tool_index]["function"]["parameters"]
-            if isinstance(budget_parameters["properties"]["limit"], str):
-                # repr(inf) is not a Python literal: retain the tool's identity without its parameters.
-                expected_request[budget_tool_index].pop("parameters")
-            self._assert_tool_definitions(chat_span, expected_request)
+            # The tools as sent, including cap_order_budget's inf default
+            self._assert_tool_definitions(chat_span, sent_tool_defs[index])
 
         self._assert_span_attributes(
             spans,
@@ -2684,3 +2788,61 @@ class TestCrewAIInstrumentor(TestCase):
         return ChatCompletionMessageToolCall(
             id=call_id, type="function", function=Function(name=name, arguments=arguments)
         )
+
+
+class TestLLMCallToolDefinitions(TestCase):
+    """Chat spans take tool definitions from the tools as sent, kept by _EmitCallStartedEventWrapper"""
+
+    SENT = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Look up an order.",
+                "parameters": {"type": "object", "properties": {"order_id": {"type": "string", "pattern": "[A-Z]+"}}},
+            },
+        }
+    ]
+    DEFINITION = {"type": "function", "name": "lookup", "description": "Look up an order."}
+
+    def setUp(self):
+        self.handler = OpenTelemetryEventHandler(trace.NoOpTracer())
+
+    def test_wrapper_keeps_tools_while_emitting(self):
+        kept = []
+
+        def emit(*_, **__):
+            kept.append(_llm_call_tools.get())
+
+        # tools passed positionally, then by keyword
+        for args, kwargs in ((("messages", self.SENT), {}), (("messages",), {"tools": self.SENT})):
+            _EmitCallStartedEventWrapper()(emit, None, args, kwargs)
+            self.assertIsNone(_llm_call_tools.get())
+        self.assertEqual(kept, [self.SENT, self.SENT])
+
+    def test_wrapper_resets_tools_when_emitting_fails(self):
+        def emit(*_, **__):
+            raise RuntimeError("emit failed")
+
+        with self.assertRaises(RuntimeError):
+            _EmitCallStartedEventWrapper()(emit, None, ("messages", self.SENT), {})
+        self.assertIsNone(_llm_call_tools.get())
+
+    def test_prefers_kept_tools(self):
+        event = MagicMock(tools=to_serializable(self.SENT))
+        token = _llm_call_tools.set(self.SENT)
+        try:
+            tool_defs = self.handler._llm_call_tool_definitions(event)
+        finally:
+            _llm_call_tools.reset(token)
+        self.assertEqual(tool_defs, [{**self.DEFINITION, "parameters": self.SENT[0]["function"]["parameters"]}])
+
+    def test_uses_event_tools_when_wrapper_kept_none(self):
+        # LLM.call and LLM.acall before CrewAI 1.14.7 build the event themselves, with the tools as sent
+        self.handler.keeps_llm_call_tools = True
+        tool_defs = self.handler._llm_call_tool_definitions(MagicMock(tools=deepcopy(self.SENT)))
+        self.assertEqual(tool_defs, [{**self.DEFINITION, "parameters": self.SENT[0]["function"]["parameters"]}])
+
+    def test_omits_parameters_without_wrapper(self):
+        tool_defs = self.handler._llm_call_tool_definitions(MagicMock(tools=to_serializable(self.SENT)))
+        self.assertEqual(tool_defs, [self.DEFINITION])
