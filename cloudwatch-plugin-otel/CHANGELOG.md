@@ -10,6 +10,25 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- Add GenAI observability: activate the upstream LangChain instrumentation when only `langchain-core` is installed,
+  and honor `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` for util-genai instrumentations (content capture
+  is never enabled by default). Privacy: if you already set it to `true`, util-genai instrumentations now capture
+  prompts and responses on spans ([#979](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/979))
+- Make LangChain/LangGraph agents evaluable in CloudWatch: set `session.id` on spans from W3C baggage, and set the
+  `aws.service.type` resource attribute (plus the AgentCore Runtime identity on AgentCore Runtime) unless already
+  set. A CLIENT span with a GenAI inference operation (`chat`, `text_completion`, `generate_content`, `embeddings`)
+  that has a nested inference CLIENT span, such as LangChain's `chat` over botocore's, is now INTERNAL, so tokens
+  count once; this changes its span kind in queries, dashboards and span-metric series
+  ([#991](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/991))
+- Support LlamaIndex and Strands Agents: `session.id`, the nested CLIENT demotion and the agent identity now also
+  apply while the upstream LlamaIndex instrumentation is instrumenting or `strands-agents` is installed, and the
+  plugin warns when a LlamaIndex app lacks the upstream instrumentation or a provider instrumentation
+  ([#994](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/994))
+- Support the OpenAI Agents SDK: `session.id`, the nested CLIENT demotion and the agent identity now also apply
+  while the upstream OpenAI Agents instrumentation is instrumenting; the plugin records `chat` spans for model
+  calls made through `LitellmModel` and `AnyLLMModel` (scope `cloudwatch.plugin.otel.genai.openai_agents`; LiteLLM
+  calls are left to `opentelemetry-instrumentation-litellm` while it is instrumenting), and warns when
+  `opentelemetry-instrumentation-genai-openai` is missing ([#998](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/998))
 - Fix unbounded span metrics cardinality on SERVER spans: the legacy fallback for
   `server.address`/`server.port` now uses `net.host.name`/`net.host.port` on SERVER spans instead of
   `net.peer.name`/`net.peer.port`, which describe the client (including its ephemeral port)

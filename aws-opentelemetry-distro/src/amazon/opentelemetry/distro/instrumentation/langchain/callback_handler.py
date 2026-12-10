@@ -5,13 +5,14 @@
 from __future__ import annotations
 
 import logging
+import sys
 from contextvars import Token
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Optional
 from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import convert_to_messages
+from langchain_core.messages import AIMessage, convert_to_messages
 from langchain_core.outputs import ChatGenerationChunk, GenerationChunk
 
 from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils import (
@@ -19,6 +20,7 @@ from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils im
     DictWithLock,
     content_to_parts,
     first_not_none,
+    get_value,
     serialize_to_json_string,
     skip_instrumentation_if_suppressed,
     to_tool_attribute_value,
@@ -50,6 +52,7 @@ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GEN_AI_TOOL_CALL_ARGUMENTS,
     GEN_AI_TOOL_CALL_ID,
     GEN_AI_TOOL_CALL_RESULT,
+    GEN_AI_TOOL_DEFINITIONS,
     GEN_AI_TOOL_DESCRIPTION,
     GEN_AI_TOOL_NAME,
     GEN_AI_TOOL_TYPE,
@@ -216,9 +219,7 @@ class OpenTelemetryCallbackHandler(BaseCallbackHandler):
             self._end_span(run_id)
             return
         span = entry.span
-        llm_output: dict | None = response.llm_output
-        model: str | None = (llm_output.get("model_name") or llm_output.get("model_id")) if llm_output else None
-        response_id: str | None = llm_output.get("id") if llm_output else None
+        model, response_id = self._extract_llm_model_and_response_id(response)
         (
             input_tokens,
             output_tokens,
@@ -256,6 +257,49 @@ class OpenTelemetryCallbackHandler(BaseCallbackHandler):
         self._set_span_attribute(span, GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, reasoning_output_tokens)
 
         self._end_span(run_id)
+
+    @staticmethod
+    def _extract_llm_model_and_response_id(response: LLMResult) -> tuple[str | None, str | None]:
+        # LLMResult(
+        #     llm_output=None,
+        #     generations=[[
+        #         ChatGeneration(
+        #             message=AIMessage(
+        #                 content=[{"type": "text", "text": "Hello, World!", "annotations": [], "id": "msg-mock"}],
+        #                 response_metadata={
+        #                     "id": "resp-mock",
+        #                     "model": "gpt-5.6-sol",
+        #                     "model_name": "gpt-5.6-sol",
+        #                 },
+        #             ),
+        #             generation_info=None,
+        #         )
+        #     ]],
+        # )
+        # https://github.com/langchain-ai/langchain/blob/16a08bda1247010c23fcfa887e421259a5fced5e/libs/partners/openai/langchain_openai/chat_models/base.py#L5195-L5382
+        llm_output = response.llm_output or {}
+        model_keys = ("model_name", "model_id", "model")
+        model = first_not_none(
+            *(str(llm_output[key]).strip() or None for key in model_keys if llm_output.get(key) is not None)
+        )
+        response_id = llm_output.get("id")
+        if response_id is not None:
+            response_id = str(response_id).strip() or None
+        for batch in response.generations:
+            for generation in batch:
+                if model and response_id:
+                    return model, response_id
+                message_metadata = getattr(getattr(generation, "message", None), "response_metadata", None) or {}
+                generation_info = generation.generation_info or {}
+                for metadata in (message_metadata, generation_info):
+                    model = first_not_none(
+                        model,
+                        *(metadata[key].strip() or None for key in model_keys if isinstance(metadata.get(key), str)),
+                    )
+                    value = metadata.get("id")
+                    if isinstance(value, str):
+                        response_id = first_not_none(response_id, value.strip() or None)
+        return model, response_id
 
     @staticmethod
     def _extract_token_usage(
@@ -557,6 +601,38 @@ class OpenTelemetryCallbackHandler(BaseCallbackHandler):
                         }
                     )
                 elif content:
+                    if isinstance(msg, AIMessage) and isinstance(content, list):
+                        # Chat models keep each tool call in content as a provider block and also parse it into
+                        # msg.tool_calls, which middleware such as HumanInTheLoopMiddleware edits in place. Tool calls
+                        # are recorded from msg.tool_calls below, so drop a content block whose ID is in msg.tool_calls.
+                        # Keep the rest: msg.tool_calls lacks them, e.g. in history messages built from content only.
+                        tool_call_block_types = {
+                            # Bedrock Converse and Anthropic, default output_version
+                            # https://github.com/langchain-ai/langchain-aws/blob/28cd7f70b943e1aa71a8d8903d7fb1251317d104/libs/aws/langchain_aws/chat_models/bedrock_converse.py#L3549-L3551
+                            # https://github.com/langchain-ai/langchain-aws/blob/28cd7f70b943e1aa71a8d8903d7fb1251317d104/libs/aws/langchain_aws/chat_models/bedrock_converse.py#L3818-L3826
+                            # https://github.com/langchain-ai/langchain/blob/bbcdd568cd02b81e5ede5aa525744e79e67c2278/libs/partners/anthropic/langchain_anthropic/chat_models.py#L2539-L2589
+                            "tool_use",
+                            # output_version="v1"; "tool_call_chunk" until the last streamed chunk
+                            # https://github.com/langchain-ai/langchain/blob/1a41b51b0295d7cc6df45cdede199b4a34649b1d/libs/core/langchain_core/messages/block_translators/bedrock_converse.py#L213-L256
+                            # https://github.com/langchain-ai/langchain/blob/1a41b51b0295d7cc6df45cdede199b4a34649b1d/libs/core/langchain_core/messages/ai.py#L573-L596
+                            "tool_call",
+                            "tool_call_chunk",
+                            # OpenAI Responses API
+                            # https://github.com/langchain-ai/langchain/blob/16a08bda1247010c23fcfa887e421259a5fced5e/libs/partners/openai/langchain_openai/chat_models/base.py#L5278-L5315
+                            "function_call",
+                            "custom_tool_call",
+                        }
+                        tool_call_ids = {tc.get("id") for tc in msg.tool_calls if tc.get("id")}
+                        content = [
+                            block
+                            for block in content
+                            if not (
+                                isinstance(block, dict)
+                                and block.get("type") in tool_call_block_types
+                                # OpenAI Responses blocks carry the tool call ID in call_id; their id is the item ID.
+                                and (block.get("call_id") or block.get("id")) in tool_call_ids
+                            )
+                        ]
                     parts.extend(content_to_parts(content))
                 tool_calls: list[dict] = getattr(msg, "tool_calls", None) or []
                 for tc in tool_calls:
@@ -856,6 +932,27 @@ class OpenTelemetryCallbackHandler(BaseCallbackHandler):
                 nested_additional_model_request_fields.get("streaming"),
             ),
         )
+        tools = first_not_none(
+            params.get("tools"),
+            params.get("functions"),
+            params_model_kwargs.get("tools"),
+            params_model_kwargs.get("functions"),
+            (metadata or {}).get("tools"),
+            (metadata or {}).get("functions"),
+            config.get("tools"),
+            config.get("functions"),
+            config_model_kwargs.get("tools"),
+            config_model_kwargs.get("functions"),
+            additional_model_request_fields.get("tools"),
+            additional_model_request_fields.get("functions"),
+            nested_additional_model_request_fields.get("tools"),
+            nested_additional_model_request_fields.get("functions"),
+        )
+        if tool_defs := self._extract_tool_definitions(tools):
+            # No depth limit: the default truncates nested tool parameter schemas.
+            self._set_span_attribute(
+                span, GEN_AI_TOOL_DEFINITIONS, serialize_to_json_string(tool_defs, max_depth=sys.maxsize)
+            )
 
     def _should_skip_chain(
         self, serialized: dict[str, Any], name: Optional[str], metadata: Optional[dict] = None
@@ -1010,8 +1107,23 @@ class OpenTelemetryCallbackHandler(BaseCallbackHandler):
             "max_tokens": "length",
             "length": "length",
             "content_filter": "content_filter",
+            # OpenAI Responses API statuses (langchain-openai >= 1.8.5 reports the status as finish_reason).
+            # Only reached when normalized_finish_reason is missing or "other".
+            "completed": "stop",
+            "incomplete": "length",
+            "failed": "error",
+            "cancelled": "error",
         }
         metadata: dict = getattr(message, "response_metadata", None) or {}
+        # langchain-openai >= 1.8.5 puts the Responses API status ("completed", "incomplete", ...) in
+        # finish_reason and adds normalized_finish_reason ("stop", "tool_call", "length", ...). Prefer the
+        # normalized value, which also accounts for tool calls, refusals and incomplete_details. Skip "other"
+        # so the raw provider value goes through finish_reason_map instead.
+        normalized: str | None = (generation_info or {}).get("normalized_finish_reason") or metadata.get(
+            "normalized_finish_reason"
+        )
+        if normalized and normalized != "other":
+            return normalized
         raw: str | None = (
             (generation_info or {}).get("finish_reason") or metadata.get("finish_reason") or metadata.get("stop_reason")
         )
@@ -1049,6 +1161,42 @@ class OpenTelemetryCallbackHandler(BaseCallbackHandler):
                 return provider
 
         return None
+
+    # Adapted from opentelemetry-python-genai (Apache-2.0), prepare_tool_definitions in
+    # https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/instrumentation/opentelemetry-instrumentation-genai-langchain/src/opentelemetry/instrumentation/genai/langchain/utils.py
+    @staticmethod
+    def _extract_tool_definitions(tools: Any) -> list[dict[str, Any]]:
+        """Normalize LangChain provider tool formats to OTel gen_ai.tool.definitions entries."""
+        if not tools:
+            return []
+        definitions = []
+        for tool in tools:
+            tool_type = get_value(tool, "type")
+            if tool_type == "function":
+                # OpenAI format (ChatOpenAI, ChatBedrockConverse, Gemini, Mistral, Cohere, ...):
+                # {"type": "function", "function": {"name", "description", "parameters"}}
+                spec = get_value(tool, "function") or {}
+                parameters = get_value(spec, "parameters")
+            elif tool_type is None:
+                # Flat formats with no "type":
+                #   Legacy OpenAI functions: {"name", "description", "parameters"}
+                #   Anthropic (ChatAnthropic, ChatBedrock InvokeModel): {"name", "description", "input_schema"}
+                spec = tool
+                parameters = get_value(spec, "parameters") or get_value(spec, "input_schema")
+            else:
+                # Provider built-in tools (e.g. web search) are not function tools.
+                continue
+
+            name = get_value(spec, "name")
+            if not name:
+                continue
+            definition = {"type": "function", "name": name}
+            if description := get_value(spec, "description"):
+                definition["description"] = description
+            if parameters:
+                definition["parameters"] = parameters
+            definitions.append(definition)
+        return definitions
 
     def _update_agent_span_content(
         self,
