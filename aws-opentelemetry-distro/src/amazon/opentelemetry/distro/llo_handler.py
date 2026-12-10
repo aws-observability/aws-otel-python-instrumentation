@@ -10,6 +10,8 @@ from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk.trace import Event as SpanEvent
 from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.trace import NonRecordingSpan
+from opentelemetry.trace.propagation import set_span_in_context
 from opentelemetry.util import types
 
 ROLE_SYSTEM = "system"
@@ -547,9 +549,10 @@ class LLOHandler:
             severity_number=SeverityNumber.INFO,
             body=event_body,
             attributes=event_attributes,
-            trace_id=span.context.trace_id,
-            span_id=span.context.span_id,
-            trace_flags=span.context.trace_flags,
+            # Correlate the event to the span it was extracted from. LogRecord derives
+            # trace_id/span_id/trace_flags from this context; passing it explicitly also keeps the
+            # event tied to that span rather than to whatever is active at emit time.
+            context=set_span_in_context(NonRecordingSpan(span.context)),
         )
 
         logger.emit(log_record)

@@ -23,10 +23,11 @@ from opentelemetry.trace import TraceFlags
 # SDK 1.40+ moved LogRecord to _internal and removed 'resource' from its constructor.
 # ReadableLogRecord wraps LogRecord with resource + scope on 1.40+.
 # Older SDKs use LogData for the same purpose and LogRecord accepts 'resource'.
+# SDK 1.46 dropped its own LogRecord entirely; ReadableLogRecord now wraps the API's.
 try:
     from opentelemetry.sdk._logs import LogRecord
 except ImportError:
-    from opentelemetry.sdk._logs._internal import LogRecord
+    from opentelemetry._logs import LogRecord
 
 try:
     from opentelemetry.sdk._logs import ReadableLogRecord
@@ -39,6 +40,41 @@ except ImportError:
     LogData = None
 
 _LOG_RECORD_ACCEPTS_RESOURCE = "resource" in inspect.signature(LogRecord.__init__).parameters
+# API 1.46 derives trace_id/span_id/trace_flags from `context` and no longer takes them as
+# constructor kwargs. They remain writable slots, so assign them afterwards: that is the only way
+# to pin the exact values these tests need, including the ``None`` the exporter still guards for.
+_LOG_RECORD_ACCEPTS_TRACE_FIELDS = "trace_id" in inspect.signature(LogRecord.__init__).parameters
+
+
+class _Proxy:
+    """Delegates attribute access to ``wrapped``, with ``overrides`` applied on top.
+
+    Names listed in ``missing`` raise :exc:`AttributeError`, which lets a test present an object
+    that predates a given field -- the only way to reach the exporter's ``getattr`` fallbacks for
+    fields every current SDK type does expose.
+    """
+
+    def __init__(self, wrapped, missing=(), **overrides):
+        self._wrapped = wrapped
+        self._missing = frozenset(missing)
+        self._overrides = overrides
+
+    def __getattr__(self, name):
+        if name in self._missing:
+            raise AttributeError(name)
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(self._wrapped, name)
+
+
+def _make_log_record(trace_id, span_id, trace_flags, **kwargs):
+    if _LOG_RECORD_ACCEPTS_TRACE_FIELDS:
+        return LogRecord(trace_id=trace_id, span_id=span_id, trace_flags=trace_flags, **kwargs)
+    log_record = LogRecord(**kwargs)
+    log_record.trace_id = trace_id
+    log_record.span_id = span_id
+    log_record.trace_flags = trace_flags
+    return log_record
 
 
 def _make_log_data(
@@ -70,9 +106,6 @@ def _make_log_data(
     log_record_kwargs = dict(
         timestamp=timestamp,
         observed_timestamp=observed_timestamp,
-        trace_id=trace_id,
-        span_id=span_id,
-        trace_flags=trace_flags,
         severity_number=severity_number,
         body=body,
         attributes=attributes if attributes else None,
@@ -80,7 +113,7 @@ def _make_log_data(
     if _LOG_RECORD_ACCEPTS_RESOURCE:
         log_record_kwargs["resource"] = resource
 
-    log_record = LogRecord(**log_record_kwargs)
+    log_record = _make_log_record(trace_id, span_id, trace_flags, **log_record_kwargs)
 
     if ReadableLogRecord is not None:
         return ReadableLogRecord(
@@ -313,12 +346,12 @@ class TestCompactConsoleLogRecordExporter(unittest.TestCase):
     def test_dropped_attributes_from_record(self):
         """Test dropped_attributes extracted from record when data lacks it."""
         data = _make_log_data()
-        # Remove dropped_attributes from data if present, add to record
-        if hasattr(data, "log_record"):
-            data.log_record.dropped_attributes = 5
-        self.exporter.export([data])
+        # ReadableLogRecord exposes dropped_attributes itself, so the data object has to be stood
+        # in for to reach the record branch of the exporter's lookup.
+        record = _Proxy(data.log_record, dropped_attributes=5)
+        self.exporter.export([_Proxy(data, missing=("dropped_attributes",), log_record=record)])
         parsed = self._get_parsed()
-        self.assertIsInstance(parsed["droppedAttributes"], int)
+        self.assertEqual(parsed["droppedAttributes"], 5)
 
     def test_dropped_attributes_defaults_to_zero(self):
         """Test droppedAttributes is always an integer."""

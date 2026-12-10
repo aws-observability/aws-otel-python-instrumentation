@@ -1085,12 +1085,22 @@ class OpenTelemetryEventHandler:
             for key, value in parameters.items():
                 if isinstance(value, dict):  # e.g. properties: each property's schema is a repr() string
                     value = {k: ast.literal_eval(v) for k, v in value.items()}
-                elif isinstance(value, list):  # e.g. required: each name is a repr() string
-                    value = [ast.literal_eval(v) for v in value]
+                elif isinstance(value, list):  # e.g. required: each name may be a repr() string
+                    value = [OpenTelemetryEventHandler._restore_list_item(item) for item in value]
                 restored[key] = value  # any other value, e.g. type, was never serialized
         except Exception:  # pylint: disable=broad-exception-caught
             return None
         return restored
+
+    @staticmethod
+    def _restore_list_item(item: Any) -> Any:
+        # An item of a serialized schema's list value, e.g. one name in `required` or one schema in `anyOf`.
+        # Which items repr() reached depends on where CrewAI's depth limit fell, so only reverse the ones that
+        # carry repr()'s punctuation. Authored strings that survived intact -- a name like "order_id", an enum
+        # value like "1" -- are values in their own right and must not be read as Python literals.
+        if isinstance(item, str) and item[:1] in "'\"{[(":
+            return ast.literal_eval(item)
+        return item
 
     @staticmethod
     def _normalize_tool_name(name: str, used_names: Optional[set[str]] = None) -> str:

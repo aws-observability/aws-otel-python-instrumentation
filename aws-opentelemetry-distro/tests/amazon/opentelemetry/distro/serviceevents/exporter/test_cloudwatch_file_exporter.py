@@ -18,11 +18,22 @@ from amazon.opentelemetry.distro.serviceevents.exporter.cloudwatch_file_exporter
     _Utf8RotatingFileHandler,
     serialize_log_record,
 )
+from opentelemetry._logs import LogRecord
 from opentelemetry.sdk._logs import ReadableLogRecord
-from opentelemetry.sdk._logs._internal import LogRecord
 from opentelemetry.sdk._logs.export import LogRecordExportResult
 from opentelemetry.sdk.metrics.export import MetricExportResult
 from opentelemetry.sdk.resources import Resource
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, set_span_in_context
+
+
+def _trace_context(trace_id, span_id, trace_flags):
+    """Context carrying the given span, which is how a LogRecord gets its trace fields.
+
+    API 1.46 derives ``trace_id``/``span_id``/``trace_flags`` from the record's context instead of
+    accepting them directly. An all-zero span context is what a record outside a trace carries.
+    """
+    span_context = SpanContext(trace_id, span_id, is_remote=False, trace_flags=TraceFlags(trace_flags))
+    return set_span_in_context(NonRecordingSpan(span_context))
 
 
 def _make_readable(
@@ -30,16 +41,14 @@ def _make_readable(
     attributes=None,
     body=None,
     timestamp=1744137998974205000,
-    trace_id=None,
-    span_id=None,
-    trace_flags=None,
+    trace_id=0,
+    span_id=0,
+    trace_flags=0,
 ):
     record = LogRecord(
         timestamp=timestamp,
         observed_timestamp=timestamp,
-        trace_id=trace_id,
-        span_id=span_id,
-        trace_flags=trace_flags,
+        context=_trace_context(trace_id, span_id, trace_flags),
         severity_text=None,
         severity_number=None,
         body=body if body is not None else {"exceptions": {"RuntimeError": 3}},

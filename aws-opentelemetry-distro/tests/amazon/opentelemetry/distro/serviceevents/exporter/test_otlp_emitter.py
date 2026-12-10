@@ -18,7 +18,7 @@ from amazon.opentelemetry.distro.serviceevents.models.endpoint_telemetry import 
 )
 from amazon.opentelemetry.distro.serviceevents.models.function_telemetry import DurationMetrics
 from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import InMemoryLogExporter, SimpleLogRecordProcessor
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.resources import Resource
@@ -27,7 +27,7 @@ from opentelemetry.sdk.resources import Resource
 def _make_emitter():
     """Create emitter with in-memory exporters for testing."""
     resource = Resource.create({"service.name": "test-svc"})
-    log_exporter = InMemoryLogExporter()
+    log_exporter = InMemoryLogRecordExporter()
     lp = LoggerProvider(resource=resource)
     lp.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
     metric_reader = InMemoryMetricReader()
@@ -267,7 +267,7 @@ class TestIncidentSnapshot:
     @staticmethod
     def _encode(log_exporter):
         """Encode the first finished log to OTLP protobuf and return (trace_id_bytes, span_id_bytes)."""
-        from opentelemetry.exporter.otlp.proto.common._internal._log_encoder import encode_logs
+        from opentelemetry.exporter.otlp.proto.common.log_encoder import encode_logs
 
         pb = encode_logs(log_exporter.get_finished_logs())
         rec = pb.resource_logs[0].scope_logs[0].log_records[0]

@@ -21,16 +21,26 @@ import unittest
 
 from opentelemetry._logs import LogRecord, SeverityNumber
 from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import InMemoryLogExporter, SimpleLogRecordProcessor
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.trace import TraceFlags
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, set_span_in_context
+
+
+def _trace_context(trace_id, span_id, trace_flags=TraceFlags.SAMPLED):
+    """Context carrying the given span, which is how a LogRecord gets its trace fields.
+
+    API 1.46 derives ``trace_id``/``span_id``/``trace_flags`` from the record's context instead of
+    accepting them directly.
+    """
+    span_context = SpanContext(trace_id, span_id, is_remote=False, trace_flags=TraceFlags(trace_flags))
+    return set_span_in_context(NonRecordingSpan(span_context))
 
 
 class TestOtlpAttributeTypeConstraints(unittest.TestCase):
     """Test OTLP LogRecord type behavior for attributes and body."""
 
     def setUp(self):
-        self.exporter = InMemoryLogExporter()
+        self.exporter = InMemoryLogRecordExporter()
         self.provider = LoggerProvider(resource=Resource.create({"service.name": "test-service"}))
         self.provider.add_log_record_processor(SimpleLogRecordProcessor(self.exporter))
         self.logger = self.provider.get_logger("test.scope")
@@ -317,9 +327,7 @@ class TestOtlpAttributeTypeConstraints(unittest.TestCase):
             body=body,
             attributes=attributes,
             severity_number=SeverityNumber.FATAL,  # critical → FATAL
-            trace_id=trace_id,
-            span_id=span_id,
-            trace_flags=TraceFlags.SAMPLED,
+            context=_trace_context(trace_id, span_id),
         )
         self.exporter.clear()
         self.logger.emit(record_to_emit)

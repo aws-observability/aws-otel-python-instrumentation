@@ -13,6 +13,14 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 ## Unreleased
 - fix(langchain): record each tool call once when it appears in both message content and the tool call list
   ([#968](https://github.com/aws-observability/aws-otel-python-instrumentation/issues/968))
+- build: upgrade to OpenTelemetry 1.46.1/0.67b1. opentelemetry-sdk 1.46.0 removed its Python-logging bridge, so the
+  distro now takes `LoggingHandler` from opentelemetry-instrumentation-logging, and it owns the
+  `OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED` constant the SDK dropped. Logs are still bridged exactly once:
+  that variable is also what makes `LoggingInstrumentor` skip installing a second handler
+  ([#997](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/997))
+- fix(crewai): restore `gen_ai.tool.definitions` parameter schemas on CrewAI 1.15, which sends a tool's `required`
+  names as plain strings rather than `repr()`s, so the whole schema was being dropped
+  ([#997](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/997))
 
 ## v0.24.0 - 2026-11-20
 - fix(langchain): report `stop` / `tool_call` / `length` instead of the raw Responses API status (`completed`)

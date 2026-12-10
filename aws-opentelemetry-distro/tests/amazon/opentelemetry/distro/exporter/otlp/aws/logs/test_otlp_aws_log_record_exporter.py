@@ -20,10 +20,10 @@ from amazon.opentelemetry.distro.exporter.otlp.aws.environment_variables import 
     AWS_TRACES_EXPORTER_SERVICE,
 )
 from amazon.opentelemetry.distro.exporter.otlp.aws.logs.otlp_aws_log_record_exporter import OTLPAwsLogRecordExporter
-from opentelemetry._logs._internal import LogRecord
+from opentelemetry._logs import LogRecord
 from opentelemetry._logs.severity import SeverityNumber
 from opentelemetry.environment_variables import OTEL_LOGS_EXPORTER, OTEL_METRICS_EXPORTER, OTEL_TRACES_EXPORTER
-from opentelemetry.exporter.otlp.proto.common._log_encoder import encode_logs
+from opentelemetry.exporter.otlp.proto.common.log_encoder import encode_logs
 from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.sdk._configuration import _get_exporter_names, _import_exporters
 from opentelemetry.sdk._logs import ReadableLogRecord
@@ -41,7 +41,7 @@ from opentelemetry.sdk.environment_variables import (
 )
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope
-from opentelemetry.trace import TraceFlags
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, set_span_in_context
 
 # Mirrors the upstream OTLP HTTP client's max attempts per export.
 _MAX_RETRIES = 6
@@ -520,11 +520,17 @@ class TestOTLPAwsLogsExporter(TestCase):
     def generate_test_log_data(count=5):
         logs = []
         for index in range(count):
-            record = LogRecord(
-                timestamp=int(time.time_ns()),
+            # API 1.46 derives trace_id/span_id/trace_flags from the record's context rather than
+            # accepting them as constructor arguments.
+            span_context = SpanContext(
                 trace_id=int(f"0x{index + 1:032x}", 16),
                 span_id=int(f"0x{index + 1:016x}", 16),
+                is_remote=False,
                 trace_flags=TraceFlags(1),
+            )
+            record = LogRecord(
+                timestamp=int(time.time_ns()),
+                context=set_span_in_context(NonRecordingSpan(span_context)),
                 severity_text="INFO",
                 severity_number=SeverityNumber.INFO,
                 body=f"Test log {index + 1}",
