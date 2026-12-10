@@ -86,8 +86,8 @@ if TYPE_CHECKING:
     from crewai.tools.tool_usage import ToolUsage
     from crewai.types.usage_metrics import UsageMetrics
 
-# The tools an LLM call sends
-_llm_call_tools: ContextVar[Optional[list]] = ContextVar("crewai_llm_call_tools", default=None)
+# The call ID and tools of the LLM call emitting its started event
+_llm_call_tools: ContextVar[Optional[Tuple[str, Optional[list]]]] = ContextVar("crewai_llm_call_tools", default=None)
 
 
 @dataclass
@@ -133,9 +133,14 @@ class _EmitCallStartedEventWrapper:
     # an authored string such as the pattern "[a-z]+" and a repr() of a list look alike. Our event handler runs
     # synchronously inside the method (see _EventBusEmitWrapper), so it reads the tools as sent instead.
 
+    # CrewAI runs event listeners in a copy of the emitting context, so an LLM call a listener starts sees these tools
+    # too: the call ID tells them apart.
+
     def __call__(self, wrapped, instance, args, kwargs) -> Any:
+        from crewai.llms.base_llm import get_current_call_id  # pylint: disable=import-outside-toplevel
+
         tools = kwargs["tools"] if "tools" in kwargs else args[1] if len(args) > 1 else None
-        token = _llm_call_tools.set(tools)
+        token = _llm_call_tools.set((get_current_call_id(), tools))
         try:
             return wrapped(*args, **kwargs)
         finally:
@@ -1004,9 +1009,9 @@ class OpenTelemetryEventHandler:
     def _llm_call_tool_definitions(self, event: "LLMCallStartedEvent") -> list:
         # The tools sent on this call, in OpenAI function format. When BaseLLM._emit_call_started_event built this
         # event, _EmitCallStartedEventWrapper kept its tools argument: event.tools is only a serialized copy of it.
-        tools = _llm_call_tools.get()
+        call_id, tools = _llm_call_tools.get() or (None, None)
         with_parameters = True
-        if tools is None:
+        if call_id is None or call_id != getattr(event, "call_id", None):
             # Some other code built this event. In CrewAI 1.10.0 to 1.15.50 that is only LLM.call and LLM.acall before
             # 1.14.7, which set event.tools to the tools themselves. But if the wrapper isn't installed, this event may
             # come from _emit_call_started_event after all, so leave out parameters rather than guess.

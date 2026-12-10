@@ -1182,7 +1182,17 @@ class TestCrewAIInstrumentor(TestCase):
             },
         }
 
-        for run in ("kickoff", "akickoff", "async_execution"):
+        # The tool of a LiteLLM call that an event listener starts when the clerk's first LLM call starts
+        stock_tool = {
+            "type": "function",
+            "function": {
+                "name": "check_stock",
+                "description": "Check the stock of a SKU.",
+                "parameters": {"type": "object", "properties": {"sku": {"type": "string"}}},
+            },
+        }
+
+        for run in ("kickoff", "akickoff", "async_execution", "listener"):
             with self.subTest(run=run):
                 self.span_exporter.clear()
                 requests = []
@@ -1262,6 +1272,25 @@ class TestCrewAIInstrumentor(TestCase):
                 crew = Crew(name="OrderCrew", agents=list(agents.values()), tasks=tasks)
                 if run == "akickoff":
                     asyncio.run(crew.akickoff())
+                elif run == "listener":
+                    # CrewAI runs event listeners in a copy of the emitting context, so the listener's call starts
+                    # while the clerk's call is still in context
+                    listener_llm = LLM(model="openai/gpt-4", is_litellm=True)
+                    listener_calls = []
+                    with crewai_event_bus.scoped_handlers(), patch(
+                        "litellm.completion", return_value=self._mock_response("In stock.")
+                    ):
+
+                        @crewai_event_bus.on(LLMCallStartedEvent)
+                        def check_stock(source, event):  # pylint: disable=unused-argument
+                            if source is clerk.llm and not listener_calls:
+                                listener_calls.append(event)
+                                listener_llm.call(
+                                    [{"role": "user", "content": "Check SKU 7."}], tools=[deepcopy(stock_tool)]
+                                )
+
+                        crew.kickoff()
+                        crewai_event_bus.flush()
                 else:
                     crew.kickoff()
 
@@ -1286,6 +1315,13 @@ class TestCrewAIInstrumentor(TestCase):
                             {name: prop["type"] for name, prop in definition["parameters"]["properties"].items()},
                             {name: prop["type"] for name, prop in sent_function["parameters"]["properties"].items()},
                         )
+                listener_spans = [s for s in spans if s.name == "chat gpt-4"]
+                self.assertEqual(len(listener_spans), 1 if run == "listener" else 0)
+                for listener_span in listener_spans:
+                    self.assertEqual(
+                        json.loads(listener_span.attributes[GEN_AI_TOOL_DEFINITIONS]),
+                        [{"type": "function", **stock_tool["function"]}],
+                    )
                 self.assertEqual(
                     self._find_span("execute_tool lookup_order").parent.span_id,
                     self._find_span("invoke_agent OrderClerk").context.span_id,
