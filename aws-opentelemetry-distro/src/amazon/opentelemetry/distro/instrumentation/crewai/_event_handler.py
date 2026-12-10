@@ -137,10 +137,15 @@ class _EmitCallStartedEventWrapper:
     # too: the call ID tells them apart.
 
     def __call__(self, wrapped, instance, args, kwargs) -> Any:
-        from crewai.llms.base_llm import get_current_call_id  # pylint: disable=import-outside-toplevel
+        try:
+            from crewai.llms.base_llm import get_current_call_id  # pylint: disable=import-outside-toplevel
 
+            call_id = get_current_call_id()
+        except Exception:  # pylint: disable=broad-exception-caught
+            # Without the call ID, keep nothing: chat spans fall back to LLMCallStartedEvent.tools
+            return wrapped(*args, **kwargs)
         tools = kwargs["tools"] if "tools" in kwargs else args[1] if len(args) > 1 else None
-        token = _llm_call_tools.set((get_current_call_id(), tools))
+        token = _llm_call_tools.set((call_id, tools))
         try:
             return wrapped(*args, **kwargs)
         finally:
