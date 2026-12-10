@@ -158,6 +158,42 @@ class TestCrewAIInstrumentor(TestCase):
         self._assert_tool_definitions(chat_span, expected_tool_definitions)
         self.assertIs(chat_span.attributes[GEN_AI_REQUEST_STREAM], False)
 
+    def test_serialized_tool_parameters_keep_plain_list_items(self):
+        """A schema's `required` names survive whether CrewAI repr()s them or sends them plain.
+
+        CrewAI's to_serializable() repr()s only the values its depth limit cuts, and where that limit falls has
+        changed between releases: 1.10 repr()d the `required` names, 1.15 sends them as authored. Reading an
+        authored name as a Python literal fails, which used to drop the whole parameter schema.
+        """
+        from amazon.opentelemetry.distro.instrumentation.crewai._event_handler import OpenTelemetryEventHandler
+
+        expected = {
+            "type": "object",
+            "properties": {"name": {"title": "Name", "type": "string"}},
+            "required": ["name"],
+        }
+        for description, required in (("plain", ["name"]), ("repr()d", ["'name'"])):
+            with self.subTest(required=description):
+                serialized = {
+                    "type": "object",
+                    # Two levels in, the property's own schema is always past the depth limit.
+                    "properties": {"name": "{'title': 'Name', 'type': 'string'}"},
+                    "required": required,
+                }
+                self.assertEqual(OpenTelemetryEventHandler._normalize_tool_parameters(serialized), expected)
+
+    def test_serialized_enum_values_are_not_read_as_literals(self):
+        """An authored enum value that looks numeric stays the string it was."""
+        from amazon.opentelemetry.distro.instrumentation.crewai._event_handler import OpenTelemetryEventHandler
+
+        serialized = {
+            "type": "object",
+            "properties": {"salutation": "{'type': 'string'}"},
+            "enum": ["1", "True", "'quoted'"],
+        }
+        normalized = OpenTelemetryEventHandler._normalize_tool_parameters(serialized)
+        self.assertEqual(normalized["enum"], ["1", "True", "quoted"])
+
     def test_openai_crew_kickoff(self):
         request_tools, expected_tool_definitions = self._run_crew_kickoff_test(
             "openai/gpt-4", GenAiProviderNameValues.OPENAI.value, "gpt-4"

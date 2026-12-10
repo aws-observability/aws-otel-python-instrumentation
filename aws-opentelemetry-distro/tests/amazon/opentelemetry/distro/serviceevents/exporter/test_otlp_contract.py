@@ -32,7 +32,7 @@ from amazon.opentelemetry.distro.serviceevents.models.endpoint_telemetry import 
 )
 from amazon.opentelemetry.distro.serviceevents.models.function_telemetry import DurationMetrics
 from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import InMemoryLogExporter, SimpleLogRecordProcessor
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.resources import Resource
@@ -48,7 +48,7 @@ def otlp_env():
             "telemetry.sdk.language": "python",
         }
     )
-    log_exporter = InMemoryLogExporter()
+    log_exporter = InMemoryLogRecordExporter()
     lp = LoggerProvider(resource=resource)
     lp.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
     metric_reader = InMemoryMetricReader()

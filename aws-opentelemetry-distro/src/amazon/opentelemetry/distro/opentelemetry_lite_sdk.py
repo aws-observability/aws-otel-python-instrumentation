@@ -10,7 +10,7 @@ import socket
 import struct
 import traceback
 from time import time_ns
-from typing import Iterator, List, Optional, Sequence
+from typing import Any, Iterator, List, Optional, Sequence
 from urllib.parse import urlparse
 
 from amazon.opentelemetry.distro._udp_span_payload import (
@@ -139,6 +139,7 @@ class TracerProvider(trace_api.TracerProvider):
         instrumenting_library_version: Optional[str] = None,
         schema_url: Optional[str] = None,
         attributes: Optional[Attributes] = None,
+        **kwargs: Any,  # absorb keyword-only parameters the API adds; see the note on Tracer.start_span
     ) -> "trace_api.Tracer":
         if not instrumenting_module_name:
             instrumenting_module_name = ""
@@ -190,6 +191,7 @@ class Tracer(trace_api.Tracer):
         record_exception: bool = True,
         set_status_on_exception: bool = True,
         end_on_exit: bool = True,
+        **kwargs: Any,  # absorb keyword-only parameters the API adds; see the note on start_span
     ) -> Iterator[trace_api.Span]:
         span = self.start_span(
             name=name,
@@ -219,6 +221,12 @@ class Tracer(trace_api.Tracer):
         start_time: Optional[int] = None,
         record_exception: bool = True,
         set_status_on_exception: bool = True,
+        # The trace API grows keyword-only parameters over time (1.46 added `_type`), and
+        # opentelemetry.util._compat.SignatureCompatABC -- which trace_api.Tracer derives from --
+        # requires an implementation to accept and ignore the ones it does not know. Declaring
+        # **kwargs here keeps this override signature-compatible as the API moves, instead of
+        # leaning on the shim that rewrites narrower overrides at class-definition time.
+        **kwargs: Any,
     ) -> trace_api.Span:
         parent_span_context = trace_api.get_current_span(context).get_span_context()
 

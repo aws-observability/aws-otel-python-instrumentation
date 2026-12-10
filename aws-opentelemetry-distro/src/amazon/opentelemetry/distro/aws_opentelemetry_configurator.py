@@ -19,6 +19,7 @@ from amazon.opentelemetry.distro._aws_attribute_keys import AWS_LOCAL_SERVICE, A
 from amazon.opentelemetry.distro._aws_resource_attribute_configurator import get_service_attribute
 from amazon.opentelemetry.distro._utils import (
     AWS_DNS_SUFFIX_PATTERN,
+    OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED,
     get_aws_session,
     is_agent_observability_enabled,
     is_lambda_environment,
@@ -54,6 +55,7 @@ from opentelemetry._logs import get_logger_provider, set_logger_provider
 from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter as OTLPHttpOTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.instrumentation.logging.handler import LoggingHandler, _overwrite_logging_config_fns
 from opentelemetry.metrics import set_meter_provider
 from opentelemetry.processor.baggage import BaggageSpanProcessor
 from opentelemetry.sdk._configuration import (
@@ -64,13 +66,9 @@ from opentelemetry.sdk._configuration import (
     _import_id_generator,
     _import_sampler,
     _OTelSDKConfigurator,
-    _overwrite_logging_config_fns,
 )
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, ConsoleLogRecordExporter, LogRecordExporter
-from opentelemetry.sdk.environment_variables import (
-    _OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED as OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED,
-)
 from opentelemetry.sdk.environment_variables import (
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OTEL_EXPORTER_OTLP_HEADERS,
@@ -321,7 +319,11 @@ def _init_logging(
         )
 
     if setup_logging_handler:
-        # Add OTel handler
+        # Add OTel handler. opentelemetry-sdk 1.46.0 dropped its own Python-logging bridge, so both
+        # the handler and the logging-config patching now come from opentelemetry-instrumentation-logging.
+        # LoggingInstrumentor skips installing a second handler whenever
+        # OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED is true, which is exactly the flag that
+        # gated this call -- so logs are still bridged once, not twice.
         handler = LoggingHandler(level=logging.NOTSET, logger_provider=provider)
         logging.getLogger().addHandler(handler)
         _overwrite_logging_config_fns(handler)

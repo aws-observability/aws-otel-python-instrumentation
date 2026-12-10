@@ -22,7 +22,8 @@ from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.trace import TraceFlags
+from opentelemetry.trace import INVALID_SPAN, NonRecordingSpan, SpanContext, TraceFlags
+from opentelemetry.trace.propagation import set_span_in_context
 
 logger = logging.getLogger(__name__)
 
@@ -160,28 +161,41 @@ class SnapshotOtlpEmitter:
         if snapshot.captures:
             body["captures"] = snapshot.captures.to_dict()
 
-        # Build trace context
-        trace_id = None
-        span_id = None
-        trace_flags = None
-        if snapshot.trace:
-            trace_id = int(snapshot.trace.trace_id, 16) if snapshot.trace.trace_id else None
-            span_id = int(snapshot.trace.span_id, 16) if snapshot.trace.span_id else None
-            if trace_id and span_id:
-                trace_flags = TraceFlags(0x01)  # SAMPLED
-
         log_record = LogRecord(
             event_name=_EVENT_NAME,
             timestamp=snapshot.timestamp * 1_000_000,  # ms to ns
             severity_number=SeverityNumber.INFO,
             body=body if body else None,
             attributes=attributes,
-            trace_id=trace_id,
-            span_id=span_id,
-            trace_flags=trace_flags,
+            # Carry the snapshot's own correlation as an explicit context. Passing a context rather
+            # than trace_id/span_id also keeps LogRecord from falling back to whatever span happens
+            # to be active at emit time, which would attribute an uncorrelated snapshot to an
+            # unrelated trace.
+            context=self._build_trace_context(snapshot),
         )
 
         self._logger.emit(log_record)
+
+    @staticmethod
+    def _build_trace_context(snapshot):
+        """Build the OTel Context carrying the snapshot's trace correlation.
+
+        Returns a context holding exactly the snapshot's trace/span ids as a NonRecordingSpan, or
+        one holding INVALID_SPAN when the snapshot has no usable correlation. The invalid case makes
+        LogRecord resolve trace_id/span_id to 0, which the OTLP encoder omits from the wire.
+        """
+        if snapshot.trace:
+            trace_id = int(snapshot.trace.trace_id, 16) if snapshot.trace.trace_id else 0
+            span_id = int(snapshot.trace.span_id, 16) if snapshot.trace.span_id else 0
+            if trace_id and span_id:
+                span_context = SpanContext(
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    is_remote=False,
+                    trace_flags=TraceFlags(TraceFlags.SAMPLED),
+                )
+                return set_span_in_context(NonRecordingSpan(span_context))
+        return set_span_in_context(INVALID_SPAN)
 
     def shutdown(self):
         """Flush and shutdown the owned LoggerProvider."""

@@ -13,6 +13,13 @@ _logger: Logger = getLogger(__name__)
 
 AGENT_OBSERVABILITY_ENABLED = "AGENT_OBSERVABILITY_ENABLED"
 OTEL_METRICS_ADD_APPLICATION_SIGNALS_DIMENSIONS = "OTEL_METRICS_ADD_APPLICATION_SIGNALS_DIMENSIONS"
+# Gates whether this distro installs the OTel ``LoggingHandler`` on the root logger (see
+# ``_init_logging``). opentelemetry-sdk exported this name as
+# ``_OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED`` until it dropped its own logging handler in
+# 1.46.0, so we now own the constant. The spelling must stay as-is: opentelemetry-instrumentation-logging
+# reads the same variable to decide whether to skip its handler, which is what keeps logs from being
+# emitted twice when both are active.
+OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED = "OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED"
 AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT = "AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT"
 AWS_EXECUTION_ENV = "AWS_EXECUTION_ENV"
 AGENTCORE_RUNTIME_EXECUTION_ENV = "AWS_BedrockAgentCore_Runtime"
