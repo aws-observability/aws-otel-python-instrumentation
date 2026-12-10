@@ -34,14 +34,9 @@ from pydantic import BaseModel, ConfigDict, Field, RootModel
 from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils import (
     GEN_AI_WORKFLOW_NAME,
     OPERATION_INVOKE_WORKFLOW,
-    try_wrap,
 )
 from amazon.opentelemetry.distro.instrumentation.crewai import CrewAIInstrumentor
-from amazon.opentelemetry.distro.instrumentation.crewai._event_handler import (
-    OpenTelemetryEventHandler,
-    _EmitCallStartedEventWrapper,
-    _llm_call_tools,
-)
+from amazon.opentelemetry.distro.instrumentation.crewai._event_handler import OpenTelemetryEventHandler
 from opentelemetry.instrumentation.threading import ThreadingInstrumentor
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -1137,241 +1132,9 @@ class TestCrewAIInstrumentor(TestCase):
         self.assertCountEqual(tool_call_names, ["tool_a", "tool_b"])
         self._assert_spans_all_ended()
 
-    # Tools as a native provider sends them, with parameters that LLMCallStartedEvent.tools, CrewAI's serialized copy,
-    # can't be decoded from: strings that look like a repr(), containers at its depth limit, and inf
-    RAW_SCHEMA_TOOLS = [
-        {
-            "type": "function",
-            "function": {
-                "name": "tag_order",
-                "description": "Tag an order.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "[x]": {"type": "string"},
-                        "42": {"type": "string"},
-                        "True": {"type": "boolean"},
-                        "limit": {"type": "number", "default": float("inf")},
-                    },
-                    "required": ["[x]", "42", "True"],
-                    "additionalProperties": {
-                        "type": ["string", "null"],
-                        "pattern": "[a-z]+",
-                        "description": "[optional] extra tag",
-                        "default": "[]",
-                        "enum": ["1", "[x]", "'quoted'", None],
-                    },
-                    "dependencies": {"42": ["[x]"]},
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "count_points",
-                "parameters": {
-                    "type": "object",
-                    "additionalProperties": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
-                    "propertyNames": {"pattern": "^[a-z]+$"},
-                },
-            },
-        },
-    ]
-
-    def _call_native_llm(self, tools: list) -> Optional[ReadableSpan]:
-        class NativeLLM(BaseLLM):
-            def call(
-                self,
-                messages,
-                tools=None,
-                callbacks=None,
-                available_functions=None,
-                from_task=None,
-                from_agent=None,
-                response_model=None,
-            ):
-                with llm_call_context():
-                    self._emit_call_started_event(messages, tools)
-                    self._emit_call_completed_event("Done.", LLMCallType.LLM_CALL, messages=messages)
-                    return "Done."
-
-        NativeLLM(model="native-test", provider="openai").call([{"role": "user", "content": "Hi"}], tools=tools)
-        return self._find_span("chat native-test")
-
-    def _raw_schema_tool_definitions_without_parameters(self) -> list:
-        definitions = []
-        for tool_dict in self.RAW_SCHEMA_TOOLS:
-            function = tool_dict["function"]
-            definition = {"type": "function", "name": function["name"]}
-            if "description" in function:
-                definition["description"] = function["description"]
-            definitions.append(definition)
-        return definitions
-
-    def test_chat_span_tool_definitions_omit_parameters_without_wrapper(self):
-        # Without the wrapper, LLMCallStartedEvent.tools may be a serialized copy: keep only tool names and descriptions
-        self.instrumentor.uninstrument()
-
-        def try_wrap_except_started_event(module, name, wrapper, should_wrap=None):
-            return name != "BaseLLM._emit_call_started_event" and try_wrap(module, name, wrapper, should_wrap)
-
-        with patch(
-            "amazon.opentelemetry.distro.instrumentation.crewai.try_wrap", side_effect=try_wrap_except_started_event
-        ):
-            self.instrumentor.instrument(tracer_provider=self.tracer_provider)
-        self.assertFalse(self.instrumentor._handler.keeps_llm_call_tools)
-
-        chat_span = self._call_native_llm(deepcopy(self.RAW_SCHEMA_TOOLS))
-        self._assert_tool_definitions(chat_span, self._raw_schema_tool_definitions_without_parameters())
-        self._assert_spans_all_ended()
-
-    def test_emit_call_started_event_wrapper_resets_tools_when_emitting_fails(self):
-        # Tools kept by a failed LLM call must not show up on a later chat span
-        def emit(*_, **__):
-            raise RuntimeError("emit failed")
-
-        tools = [{"type": "function", "function": {"name": "lookup_order", "parameters": {"type": "object"}}}]
-        with self.assertRaises(RuntimeError):
-            _EmitCallStartedEventWrapper()(emit, None, ("messages", tools), {})
-        self.assertIsNone(_llm_call_tools.get())
-
-    def test_instrument_wraps_emit_call_started_event(self):
-        self.assertTrue(self.instrumentor._handler.keeps_llm_call_tools)
-        self.assertTrue(hasattr(BaseLLM._emit_call_started_event, "__wrapped__"))
-        self.instrumentor.uninstrument()
-        self.assertFalse(hasattr(BaseLLM._emit_call_started_event, "__wrapped__"))
-
-    # Pseudo-e2e tests of chat span tool definitions: crews whose agents each have several tools, running on CrewAI's
-    # native OpenAI provider against a mock HTTP transport. LLMCallStartedEvent.tools, CrewAI's serialized copy of the
-    # tools, loses schema detail, so chat spans record the tools as sent only if _EmitCallStartedEventWrapper's
-    # context variable reaches our event handler, in each thread and asyncio task an LLM call runs in.
-
-    # The arguments the mock model calls each agent's first tool with
-    NATIVE_TOOL_ARGUMENTS = {
-        "lookup_order": {"order_id": "A1"},
-        "schedule_delivery": {
-            "order_id": "A1",
-            "windows": [{"day": "Mon", "slots": [{"start": "09:00", "end": "10:00"}]}],
-        },
-    }
-    # The tools each agent of _order_agents has, as CrewAI names them
-    ORDER_AGENT_TOOLS = {
-        "OrderClerk": ["lookup_order", "cancel_order"],
-        "DeliveryPlanner": ["schedule_delivery", "estimate_shipping"],
-    }
-
     def test_native_crew_chat_spans_record_each_agents_tools(self):
-        clerk, planner = self._order_agents()
-        crew = Crew(
-            name="OrderCrew",
-            agents=[clerk, planner],
-            tasks=[
-                Task(description="Check order A1.", expected_output="Its status.", agent=clerk),
-                Task(description="Schedule delivery of order A1.", expected_output="A delivery plan.", agent=planner),
-            ],
-        )
-        sent_tools = self._record_llm_call_tools(type(clerk.llm))
-
-        with patch.object(crewai_event_bus, "emit", wraps=crewai_event_bus.emit) as emitted_events:
-            crew.kickoff()
-
-        self._assert_chat_spans_record_agent_tools(sent_tools, self.ORDER_AGENT_TOOLS)
-        self._assert_event_tools_lose_schema(emitted_events, sent_tools)
-        self._assert_tool_spans_under_agents()
-        self._assert_spans_all_ended()
-
-    def test_native_crew_concurrent_agents_chat_spans_record_own_tools(self):
-        # Async tasks run their agents in threads. Hold each thread's first chat span in our event handler until the
-        # other's arrives, and again until both have read their LLM call's tools, so both read while both LLM calls
-        # keep theirs: tools shared across threads, rather than kept per thread, would show up on the wrong span.
-        clerk, planner = self._order_agents()
-        summarizer = Agent(
-            role="Summarizer", goal="Summarize", backstory="Summarizer.", llm=self._native_openai_llm(), tools=[]
-        )
-        clerk_task = Task(
-            description="Check order A1.", expected_output="Its status.", agent=clerk, async_execution=True
-        )
-        planner_task = Task(
-            description="Schedule delivery of order A1.",
-            expected_output="A delivery plan.",
-            agent=planner,
-            async_execution=True,
-        )
-        summary_task = Task(
-            description="Summarize the order.",
-            expected_output="A summary.",
-            agent=summarizer,
-            context=[clerk_task, planner_task],
-        )
-        crew = Crew(
-            name="ConcurrentOrderCrew",
-            agents=[clerk, planner, summarizer],
-            tasks=[clerk_task, planner_task, summary_task],
-        )
-        sent_tools = self._record_llm_call_tools(type(clerk.llm))
-
-        overlap_errors = self._overlap_first_chat_spans_of_two_threads()
-        crew.kickoff()
-
-        self.assertEqual(overlap_errors, [], "the two async tasks' LLM calls never overlapped")
-        self._assert_chat_spans_record_agent_tools(sent_tools, {**self.ORDER_AGENT_TOOLS, "Summarizer": []})
-        self._assert_tool_spans_under_agents()
-        self._assert_spans_all_ended()
-
-    def test_native_crew_akickoff_chat_spans_record_each_agents_tools(self):
-        # Agents of an akickoff call LLM.acall in some CrewAI versions, such as 1.10.0, and LLM.call in others
-        clerk, planner = self._order_agents()
-        crew = Crew(
-            name="AsyncOrderCrew",
-            agents=[clerk, planner],
-            tasks=[
-                Task(description="Check order A1.", expected_output="Its status.", agent=clerk),
-                Task(description="Schedule delivery of order A1.", expected_output="A delivery plan.", agent=planner),
-            ],
-        )
-        sent_tools = self._record_llm_call_tools(type(clerk.llm))
-
-        with patch.object(crewai_event_bus, "emit", wraps=crewai_event_bus.emit) as emitted_events:
-            asyncio.run(crew.akickoff())
-
-        self._assert_chat_spans_record_agent_tools(sent_tools, self.ORDER_AGENT_TOOLS)
-        self._assert_event_tools_lose_schema(emitted_events, sent_tools)
-        self._assert_tool_spans_under_agents()
-        self._assert_spans_all_ended()
-
-    def _overlap_first_chat_spans_of_two_threads(self) -> list:
-        # Holds the first chat span of each of two threads in our event handler until the other's arrives, and again
-        # until both have read their LLM call's tools. Returns the errors of waits that timed out.
-        handler = self.instrumentor._handler
-        tool_definitions = handler._llm_call_tool_definitions
-        barrier = threading.Barrier(2, timeout=10)
-        held_threads = set()
-        lock = threading.Lock()
-        overlap_errors = []
-
-        def wait(hold: bool) -> None:
-            if hold:
-                try:
-                    barrier.wait()
-                except threading.BrokenBarrierError as error:
-                    overlap_errors.append(error)
-
-        def overlapping_tool_definitions(event):
-            with lock:
-                hold = len(held_threads) < 2 and threading.get_ident() not in held_threads
-                held_threads.add(threading.get_ident())
-            wait(hold)
-            definitions = tool_definitions(event)
-            wait(hold)
-            return definitions
-
-        patcher = patch.object(handler, "_llm_call_tool_definitions", side_effect=overlapping_tool_definitions)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return overlap_errors
-
-    def _order_agents(self) -> tuple:
-        # Two agents on native OpenAI LLMs, each with a tool the mock model calls and another it doesn't
+        # Two agents with different tools on CrewAI's native OpenAI provider, whose HTTP transport is the only mock.
+        # Each chat span records the tools its own agent's request sent, parameters included, however the crew runs.
         class TimeSlot(BaseModel):
             start: str
             end: str
@@ -1406,139 +1169,132 @@ class TestCrewAIInstrumentor(TestCase):
             """Estimate the shipping cost of a parcel."""
             return f"{weight_kg * (2.5 if express else 1.0):.2f} USD"
 
-        clerk = Agent(
-            role="OrderClerk",
-            goal="Check orders",
-            backstory="Clerk.",
-            llm=self._native_openai_llm(),
-            tools=[lookup_order, cancel_order],
-        )
-        planner = Agent(
-            role="DeliveryPlanner",
-            goal="Plan deliveries",
-            backstory="Planner.",
-            llm=self._native_openai_llm(),
-            tools=[schedule_delivery, estimate_shipping],
-        )
-        return clerk, planner
-
-    def _native_openai_llm(self) -> BaseLLM:
-        llm = LLM(model="openai/gpt-4o", is_litellm=False)
-        self.assertNotIsInstance(llm, LLM)  # CrewAI's native OpenAICompletion, not LiteLLM
-        transport = httpx.MockTransport(self._native_openai_response)
-        sync_client = OpenAI(api_key="fake-key", http_client=httpx.Client(transport=transport))
-        self.addCleanup(sync_client.close)
-        # CrewAI has no public seam for replacing the provider clients. CrewAI 1.11+ made them private attributes.
-        prefix = "_" if hasattr(llm, "_client") else ""
-        setattr(llm, f"{prefix}client", sync_client)
-        setattr(
-            llm,
-            f"{prefix}async_client",
-            AsyncOpenAI(api_key="fake-key", http_client=httpx.AsyncClient(transport=transport)),
-        )
-        return llm
-
-    @classmethod
-    def _native_openai_response(cls, request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/input_tokens"):
-            # Recent CrewAI versions count a request's tokens with the Responses API
-            return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 10})
-        body = json.loads(request.content)
-        tool_names = [t["function"]["name"] for t in body.get("tools") or []]
-        if tool_names and not any(message.get("role") == "tool" for message in body["messages"]):
-            # Call the agent's first tool, then answer once its result is in the conversation
-            name = next(name for name in tool_names if name in cls.NATIVE_TOOL_ARGUMENTS)
-            function = {"name": name, "arguments": json.dumps(cls.NATIVE_TOOL_ARGUMENTS[name])}
-            message = {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [{"id": f"call_{name}", "type": "function", "function": function}],
-            }
-        else:
-            message = {"role": "assistant", "content": "Thought: I now know the final answer\nFinal Answer: Done."}
-        choice = {"index": 0, "message": message, "finish_reason": "tool_calls" if "tool_calls" in message else "stop"}
-        return httpx.Response(
-            200,
-            json={
-                "id": "chatcmpl-mock",
-                "object": "chat.completion",
-                "created": 1,
-                "model": body["model"],
-                "choices": [choice],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-            },
-        )
-
-    def _record_llm_call_tools(self, llm_class: type) -> list:
-        # The tools each LLM call is asked to send, as (agent role, tool definitions), from the LLM's public call and
-        # acall methods: independent of how the instrumentation keeps them
-        sent_tools = []
-        original_call, original_acall = llm_class.call, llm_class.acall
-
-        def record(args, kwargs):
-            tools = kwargs["tools"] if "tools" in kwargs else args[1] if len(args) > 1 else None
-            fields = ("name", "description", "parameters")
-            definitions = [{"type": "function", **{k: t["function"][k] for k in fields}} for t in tools or []]
-            sent_tools.append((kwargs["from_agent"].role, definitions))
-
-        def call(llm, *args, **kwargs):
-            record(args, kwargs)
-            return original_call(llm, *args, **kwargs)
-
-        async def acall(llm, *args, **kwargs):
-            record(args, kwargs)
-            return await original_acall(llm, *args, **kwargs)
-
-        for name, method in (("call", call), ("acall", acall)):
-            patcher = patch.object(llm_class, name, method)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        return sent_tools
-
-    def _assert_chat_spans_record_agent_tools(self, sent_tools: list, agent_tools: Dict[str, list]) -> None:
-        # Each chat span records the tools its agent's LLM call sent, parameters included, and no other agent's
-        sent_by_role: Dict[str, list] = {}
-        for role, definitions in sent_tools:
-            self.assertEqual(sent_by_role.setdefault(role, definitions), definitions)
-        self.assertEqual({role: [d["name"] for d in defs] for role, defs in sent_by_role.items()}, agent_tools)
-
-        agent_spans = {
-            span.context.span_id: span.name.removeprefix("invoke_agent ")
-            for span in self.span_exporter.get_finished_spans()
-            if span.name.startswith("invoke_agent ")
+        agent_tools = {
+            "OrderClerk": [lookup_order, cancel_order],
+            "DeliveryPlanner": [schedule_delivery, estimate_shipping],
         }
-        chat_spans = self._spans("chat gpt-4o")
-        self.assertEqual(len(chat_spans), len(sent_tools))
-        recorded_roles = []
-        for chat_span in chat_spans:
-            role = agent_spans.get(chat_span.parent.span_id)
-            recorded_roles.append(role)
-            expected = sent_by_role[role]
-            if not expected:
-                self.assertNotIn(GEN_AI_TOOL_DEFINITIONS, chat_span.attributes)
-                continue
-            self.assertTrue(all("parameters" in definition for definition in expected))
-            self._assert_tool_definitions(chat_span, expected)
-        self.assertCountEqual(recorded_roles, [role for role, _ in sent_tools])
+        # The mock model calls each agent's first tool with these arguments, then answers
+        tool_arguments = {
+            "lookup_order": {"order_id": "A1"},
+            "schedule_delivery": {
+                "order_id": "A1",
+                "windows": [{"day": "Mon", "slots": [{"start": "09:00", "end": "10:00"}]}],
+            },
+        }
 
-    def _assert_event_tools_lose_schema(self, emitted_events: MagicMock, sent_tools: list) -> None:
-        # LLMCallStartedEvent.tools, CrewAI's serialized copy, lost schema detail of some tools: chat spans that match
-        # the tools as sent didn't take their tool definitions from it
-        event_tools = [
-            [{"type": "function", **t["function"]} for t in call.kwargs["event"].tools or []]
-            for call in emitted_events.call_args_list
-            if isinstance(call.kwargs.get("event"), LLMCallStartedEvent)
-        ]
-        self.assertEqual(len(event_tools), len(sent_tools))
-        self.assertTrue(any(tools not in [defs for _, defs in sent_tools] for tools in event_tools))
+        for run in ("kickoff", "akickoff", "async_execution"):
+            with self.subTest(run=run):
+                self.span_exporter.clear()
+                requests = []
+                # With async_execution the agents run in parallel threads: hold each agent's first request until the
+                # other's arrives, so both run at once
+                barrier = threading.Barrier(2, timeout=10) if run == "async_execution" else None
+                held = set()
 
-    def _assert_tool_spans_under_agents(self) -> None:
-        self._assert_span_parent(
-            self._find_span("execute_tool lookup_order"), self._find_span("invoke_agent OrderClerk")
-        )
-        self._assert_span_parent(
-            self._find_span("execute_tool schedule_delivery"), self._find_span("invoke_agent DeliveryPlanner")
-        )
+                def respond(request: httpx.Request) -> httpx.Response:
+                    if request.url.path.endswith("/input_tokens"):
+                        # Recent CrewAI versions count a request's tokens with the Responses API
+                        return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 10})
+                    body = json.loads(request.content)
+                    requests.append(body)
+                    names = [t["function"]["name"] for t in body.get("tools") or []]
+                    if barrier and names[0] not in held:
+                        held.add(names[0])
+                        barrier.wait()
+                    if not any(message.get("role") == "tool" for message in body["messages"]):
+                        function = {"name": names[0], "arguments": json.dumps(tool_arguments[names[0]])}
+                        tool_call = {"id": f"call_{names[0]}", "type": "function", "function": function}
+                        message = {"role": "assistant", "content": None, "tool_calls": [tool_call]}
+                    else:
+                        message = {
+                            "role": "assistant",
+                            "content": "Thought: I now know the final answer\nFinal Answer: Done.",
+                        }
+                    finish_reason = "tool_calls" if "tool_calls" in message else "stop"
+                    return httpx.Response(
+                        200,
+                        json={
+                            "id": "chatcmpl-mock",
+                            "object": "chat.completion",
+                            "created": 1,
+                            "model": body["model"],
+                            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                        },
+                    )
+
+                agents = {}
+                for role, tools in agent_tools.items():
+                    llm = LLM(model="openai/gpt-4o", is_litellm=False)
+                    transport = httpx.MockTransport(respond)
+                    # CrewAI has no public seam for the provider clients; CrewAI 1.11+ made them private attributes
+                    prefix = "_" if hasattr(llm, "_client") else ""
+                    setattr(
+                        llm,
+                        f"{prefix}client",
+                        OpenAI(api_key="fake-key", http_client=httpx.Client(transport=transport)),
+                    )
+                    setattr(
+                        llm,
+                        f"{prefix}async_client",
+                        AsyncOpenAI(api_key="fake-key", http_client=httpx.AsyncClient(transport=transport)),
+                    )
+                    agents[role] = Agent(role=role, goal=f"Act as {role}", backstory=f"{role}.", llm=llm, tools=tools)
+                clerk, planner = agents["OrderClerk"], agents["DeliveryPlanner"]
+                is_async = run == "async_execution"
+                tasks = [
+                    Task(
+                        description="Check order A1.",
+                        expected_output="Its status.",
+                        agent=clerk,
+                        async_execution=is_async,
+                    ),
+                    Task(
+                        description="Schedule delivery of order A1.",
+                        expected_output="A delivery plan.",
+                        agent=planner,
+                        async_execution=is_async,
+                    ),
+                ]
+                if is_async:
+                    # A crew can't end with two async tasks
+                    tasks.append(Task(description="Confirm order A1.", expected_output="A confirmation.", agent=clerk))
+                crew = Crew(name="OrderCrew", agents=list(agents.values()), tasks=tasks)
+                if run == "akickoff":
+                    asyncio.run(crew.akickoff())
+                else:
+                    crew.kickoff()
+
+                spans = self.span_exporter.get_finished_spans()
+                agent_spans = {s.context.span_id: s for s in spans if s.name.startswith("invoke_agent ")}
+                chat_spans = [s for s in spans if s.name == "chat gpt-4o"]
+                self.assertEqual(len(chat_spans), len(requests))
+                for chat_span in chat_spans:
+                    role = agent_spans[chat_span.parent.span_id].name.removeprefix("invoke_agent ")
+                    definitions = json.loads(chat_span.attributes[GEN_AI_TOOL_DEFINITIONS])
+                    validate_otel_genai_schema(definitions, "gen-ai-tool-definitions")
+                    self.assertEqual([d["name"] for d in definitions], [t.name for t in agent_tools[role]])
+                    # The request this agent sent. CrewAI's provider rewrites schemas after the chat span records
+                    # them, such as dropping titles and defaults, so compare each property's type
+                    sent = next(
+                        r["tools"] for r in requests if r["tools"][0]["function"]["name"] == definitions[0]["name"]
+                    )
+                    for definition, sent_tool in zip(definitions, sent):
+                        sent_function = sent_tool["function"]
+                        self.assertEqual(definition["description"], sent_function["description"])
+                        self.assertEqual(
+                            {name: prop["type"] for name, prop in definition["parameters"]["properties"].items()},
+                            {name: prop["type"] for name, prop in sent_function["parameters"]["properties"].items()},
+                        )
+                self.assertEqual(
+                    self._find_span("execute_tool lookup_order").parent.span_id,
+                    self._find_span("invoke_agent OrderClerk").context.span_id,
+                )
+                self.assertEqual(
+                    self._find_span("execute_tool schedule_delivery").parent.span_id,
+                    self._find_span("invoke_agent DeliveryPlanner").context.span_id,
+                )
+                self._assert_spans_all_ended()
 
     def test_native_tool_failure_does_not_end_agent_span(self):
         @tool
