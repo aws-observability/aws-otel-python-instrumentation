@@ -11,6 +11,7 @@ import sys
 import pytest
 from conftest import (
     AUTO_INSTRUMENTATION,
+    failing_instrumentor_site,
     operator_pythonpath,
     read_records,
     run_in_container,
@@ -349,6 +350,23 @@ def test_built_image_starts_auto_instrumentation_on_a_supported_python(image_pay
     assert state["distro_loaded"]
     assert state["tracer_provider"] == "opentelemetry.sdk.trace.TracerProvider"
     assert state["urllib3"].startswith(IMAGE_MOUNT + "/")
+
+
+# Reported in review: no built-image test ran the real SDK into a failed initialization, so a change to the teardown or
+# to the order of the bootstrap's patches could break it without failing CI. The application ships an instrumentation
+# that raises once the payload's own instrumentations have started.
+def test_built_image_undoes_a_failed_initialization(image_payload, tmp_path):
+    site_packages = "/usr/local/lib/python3.11/site-packages"
+    application = failing_instrumentor_site(tmp_path)
+    state, stderr = _run_built_image(image_payload, "python:3.11-slim", copy_in=[(f"{application}/.", site_packages)])
+    assert (
+        '[aws-instrumentation] SDK skipped: reason=init_failed detail="error when importing/initializing Python '
+        'OpenTelemetry auto-instrumentation: RuntimeError: instrumentor failed on purpose"'
+    ) in stderr
+    assert not state["distro_loaded"]
+    assert state["tracer_provider"] is None
+    assert [entry for entry in state["sys_path"] if entry.startswith(IMAGE_MOUNT)] == []
+    assert IMAGE_MOUNT not in state["pythonpath"]
 
 
 def test_built_image_skips_an_unsupported_python(image_payload, tmp_path):

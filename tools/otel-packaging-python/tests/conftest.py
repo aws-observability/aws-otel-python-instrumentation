@@ -168,6 +168,63 @@ def python_without_packages(tmp_path):
     return str(venv / "bin" / "python")
 
 
+# An instrumentor that fails after the payload's own instrumentors have patched their libraries: initialization has
+# already started everything when it raises.
+FAILING_INSTRUMENTOR = """
+import logging
+import threading
+import time
+
+from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
+
+
+class AddedDuringInitialization(logging.Handler):
+    def emit(self, record):
+        pass
+
+
+class FailingInstrumentor(BaseInstrumentor):
+    def instrumentation_dependencies(self):
+        return []
+
+    def _instrument(self, **kwargs):
+        # A thread that imports more of the SDK while it finishes, the way a final flush can: the teardown waits for
+        # it, and must remove what it imported meanwhile.
+        def import_late():
+            time.sleep(0.5)
+            import opentelemetry.instrumentation.zz_failing.late  # noqa: F401  (the application's, not ours)
+
+        threading.Thread(target=import_late).start()
+        # Changes to logging that no uninstrument() undoes, the way a configurator makes them.
+        logging.getLogger().addHandler(AddedDuringInitialization())
+        logging.getLogger().setLevel(logging.DEBUG)
+        logging.setLogRecordFactory(lambda *args, **kwargs: logging.LogRecord(*args, **kwargs))
+        raise RuntimeError("instrumentor failed on purpose")
+
+    def _uninstrument(self, **kwargs):
+        pass
+"""
+
+
+def failing_instrumentor_site(tmp_path):
+    """Site-packages with an instrumentation package the application installed itself (FAILING_INSTRUMENTOR):
+    opentelemetry.* modules that are not the payload's, which the teardown must remove too."""
+    site = tmp_path / "application-site-packages"
+    dist_info = site / "opentelemetry_instrumentation_zz_failing-1.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: opentelemetry-instrumentation-zz-failing\nVersion: 1.0\n\n"
+    )
+    (dist_info / "entry_points.txt").write_text(
+        "[opentelemetry_instrumentor]\nzz_failing = opentelemetry.instrumentation.zz_failing:FailingInstrumentor\n"
+    )
+    package = site / "opentelemetry" / "instrumentation" / "zz_failing"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(FAILING_INSTRUMENTOR)
+    (package / "late.py").write_text("")
+    return site
+
+
 def operator_pythonpath(payload, *customer_entries):
     """PYTHONPATH as the operator sets it: the auto_instrumentation directory, the customer's entries, the payload."""
     return os.pathsep.join([str(payload / AUTO_INSTRUMENTATION), *map(str, customer_entries), str(payload)])

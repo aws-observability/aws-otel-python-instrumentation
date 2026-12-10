@@ -22,6 +22,7 @@ from conftest import (
     AUTO_INSTRUMENTATION,
     CONTAINER,
     OPERATOR_ENV,
+    failing_instrumentor_site,
     operator_environment,
     operator_pythonpath,
     python_without_packages,
@@ -32,43 +33,6 @@ from conftest import (
 
 # Interpreters older than the payload supports, which the operator injects into just the same.
 OLD_INTERPRETERS = ["2.7", "3.5", "3.6", "3.7", "3.8", "3.9"]
-
-# An instrumentor that fails after the payload's own instrumentors have patched their libraries: initialization has
-# already started everything when it raises.
-FAILING_INSTRUMENTOR = """
-import logging
-import threading
-import time
-
-from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
-
-
-class AddedDuringInitialization(logging.Handler):
-    def emit(self, record):
-        pass
-
-
-class FailingInstrumentor(BaseInstrumentor):
-    def instrumentation_dependencies(self):
-        return []
-
-    def _instrument(self, **kwargs):
-        # A thread that imports more of the SDK while it finishes, the way a final flush can: the teardown waits for
-        # it, and must remove what it imported meanwhile.
-        def import_late():
-            time.sleep(0.5)
-            import opentelemetry.instrumentation.zz_failing.late  # noqa: F401  (the application's, not ours)
-
-        threading.Thread(target=import_late).start()
-        # Changes to logging that no uninstrument() undoes, the way a configurator makes them.
-        logging.getLogger().addHandler(AddedDuringInitialization())
-        logging.getLogger().setLevel(logging.DEBUG)
-        logging.setLogRecordFactory(lambda *args, **kwargs: logging.LogRecord(*args, **kwargs))
-        raise RuntimeError("instrumentor failed on purpose")
-
-    def _uninstrument(self, **kwargs):
-        pass
-"""
 
 # Printed by the application after sitecustomize ran: what the process looks like to it.
 APPLICATION_STATE_SCRIPT = """
@@ -396,31 +360,12 @@ def test_inject_keeps_the_operator_variables(payload):
 # Teardown after a failed initialization, on the payload the image ships
 
 
-def _failing_instrumentor_site(tmp_path):
-    # An instrumentation package the application installed itself: opentelemetry.* modules that are not the
-    # payload's, which the teardown must remove too.
-    site = tmp_path / "application-site-packages"
-    dist_info = site / "opentelemetry_instrumentation_zz_failing-1.0.dist-info"
-    dist_info.mkdir(parents=True)
-    (dist_info / "METADATA").write_text(
-        "Metadata-Version: 2.1\nName: opentelemetry-instrumentation-zz-failing\nVersion: 1.0\n\n"
-    )
-    (dist_info / "entry_points.txt").write_text(
-        "[opentelemetry_instrumentor]\nzz_failing = opentelemetry.instrumentation.zz_failing:FailingInstrumentor\n"
-    )
-    package = site / "opentelemetry" / "instrumentation" / "zz_failing"
-    package.mkdir(parents=True)
-    (package / "__init__.py").write_text(FAILING_INSTRUMENTOR)
-    (package / "late.py").write_text("")
-    return site
-
-
 def _run_application(payload, receiver, tmp_path, fail, script=APPLICATION_STATE_SCRIPT, extra_env=None):
     # The failing instrumentor sits after the payload, where an application's site-packages are, so that its entry
     # point loads last.
     pythonpath = operator_pythonpath(payload)
     if fail:
-        pythonpath += os.pathsep + str(_failing_instrumentor_site(tmp_path))
+        pythonpath += os.pathsep + str(failing_instrumentor_site(tmp_path))
     environment = operator_environment(receiver)
     environment["TEST_PAYLOAD"] = str(payload)
     if fail:
