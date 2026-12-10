@@ -1006,6 +1006,31 @@ class TestCrewAIInstrumentor(TestCase):
                 self.assertEqual(agent_span.status.status_code, expected_status)
                 self._assert_spans_all_ended()
 
+    def test_lite_agent_guardrail_nested_kickoff(self):
+        # a different agent kicked off inside the guardrail (as a string guardrail's LLMGuardrail does) is parented to
+        # the attempt's span too, but is its own kickoff: it gets its own span rather than being folded as a retry
+        llm = LLM(model="openai/gpt-4", is_litellm=True)
+        attempts = 0
+
+        def guardrail(output):
+            nonlocal attempts
+            attempts += 1
+            LiteAgent(role="Checker", goal="Check", backstory="Checker.", llm=llm).kickoff("Check it.")
+            return (True, output.raw) if attempts == 2 else (False, "Try again.")
+
+        agent = LiteAgent(role="Guarded", goal="Answer", backstory="Agent.", llm=llm, guardrail=guardrail)
+        responses = [self._mock_response(f"Final Answer: {i}") for i in range(4)]
+        with patch("litellm.completion", side_effect=responses):
+            agent.kickoff("Go.")
+        spans = self.span_exporter.get_finished_spans()
+        (agent_span,) = [s for s in spans if s.name == "invoke_agent Guarded"]
+        checker_spans = [s for s in spans if s.name == "invoke_agent Checker"]
+        self.assertEqual(len(checker_spans), 2)
+        for checker_span in checker_spans:
+            self._assert_span_parent(checker_span, agent_span)
+        self.assertEqual(agent_span.status.status_code, StatusCode.OK)
+        self._assert_spans_all_ended()
+
     def test_lite_agent_events_with_missing_source_data(self):
         # the source may lack role/llm (e.g. customer code emitting events, or the deprecated LiteAgent class)
         class UnreadableArguments(BaseModel):

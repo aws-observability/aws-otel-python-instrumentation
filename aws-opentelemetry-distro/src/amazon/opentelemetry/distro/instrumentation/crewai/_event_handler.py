@@ -412,8 +412,9 @@ class OpenTelemetryEventHandler:
         # retry into the attempt's span, matching Agent.kickoff(), whose guardrail retries emit no new start event.
         # Each retry also leaves an unpaired scope on CrewAI's event stack, so when kickoff() runs inside a crew tool,
         # CrewAI pairs the tool's finish event with the wrong start and that tool span ends with the crew instead.
-        # That's a CrewAI bug, tracked upstream: https://github.com/crewAIInc/crewAI/issues/8536, with the fix in
-        # https://github.com/crewAIInc/crewAI/pull/8544. Once it ships, retries emit no start event and this is a no-op.
+        # That's a CrewAI bug (https://github.com/crewAIInc/crewAI/issues/8536, closed as stale), with a fix proposed in
+        # https://github.com/crewAIInc/crewAI/pull/8544 (unmerged). If it lands, retries emit no start event and this
+        # is a no-op.
         agent_id = getattr(source, "id", None)
         retried = self._event_id_to_span.get(event.parent_event_id) if event.parent_event_id else None
         if (
