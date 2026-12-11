@@ -57,6 +57,9 @@ RUN if [ $TARGETARCH = "amd64" ]; then export ARCH="x86_64" ; \
     && cargo test  --target ${ARCH}-unknown-linux-musl \
     && cargo install --target ${ARCH}-unknown-linux-musl --path . --root .
 
+# Empty mount path for the shared volume; the scratch stage below has no shell to create it.
+RUN mkdir -p /otel-auto-instrumentation-python
+
 # Stage 3: Build the distribution image by copying the THIRD-PARTY-LICENSES, the custom built cp command from stage 2, and the installed ADOT Python from stage 1 to their respective destinations
 FROM scratch
 
@@ -65,3 +68,7 @@ ADD THIRD-PARTY-LICENSES ./THIRD-PARTY-LICENSES
 
 COPY --from=builder /usr/src/cp-utility/bin/cp-utility /bin/cp
 COPY --from=build /operator-build/workspace /autoinstrumentation
+
+COPY --from=builder --chown=65534:65534 /otel-auto-instrumentation-python /otel-auto-instrumentation-python
+USER 65534:65534
+VOLUME ["/otel-auto-instrumentation-python"]
