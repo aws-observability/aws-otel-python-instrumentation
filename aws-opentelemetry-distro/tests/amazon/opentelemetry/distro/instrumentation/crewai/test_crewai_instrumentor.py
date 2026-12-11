@@ -20,6 +20,7 @@ from conftest import call_mock_llm, validate_otel_genai_schema
 if sys.version_info < (3, 10) or sys.version_info >= (3, 14):
     raise unittest.SkipTest("crewai requires >=3.10, <3.14")
 
+import httpx
 from crewai import LLM, Agent, Crew, Task
 from crewai.events import crewai_event_bus
 from crewai.events.types.agent_events import LiteAgentExecutionCompletedEvent, LiteAgentExecutionStartedEvent
@@ -28,6 +29,7 @@ from crewai.flow.flow import Flow, start
 from crewai.lite_agent import LiteAgent
 from crewai.llms.base_llm import BaseLLM, llm_call_context
 from crewai.tools import tool
+from openai import AsyncOpenAI, OpenAI
 from pydantic import BaseModel, ConfigDict, Field, RootModel
 
 from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils import (
@@ -35,6 +37,7 @@ from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils im
     OPERATION_INVOKE_WORKFLOW,
 )
 from amazon.opentelemetry.distro.instrumentation.crewai import CrewAIInstrumentor
+from amazon.opentelemetry.distro.instrumentation.crewai._event_handler import OpenTelemetryEventHandler
 from opentelemetry.instrumentation.threading import ThreadingInstrumentor
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -163,8 +166,6 @@ class TestCrewAIInstrumentor(TestCase):
         request_tools, expected_tool_definitions = self._run_crew_kickoff_test(
             "openai/gpt-4", GenAiProviderNameValues.OPENAI.value, "gpt-4"
         )
-
-        from amazon.opentelemetry.distro.instrumentation.crewai._event_handler import OpenTelemetryEventHandler
 
         attributes = {}
         OpenTelemetryEventHandler._set_llm_request_span_attributes(
@@ -865,18 +866,17 @@ class TestCrewAIInstrumentor(TestCase):
         llm.supports_function_calling = lambda: True
         agent = Agent(role="AsyncAgent", goal="Greet", backstory="Async.", llm=llm, tools=[async_tool])
 
-        responses = iter(
+        sent_tool_defs = []
+        mock_completion = self._recording_completion(
+            sent_tool_defs,
             [
                 self._mock_response(tool_calls=[self._mock_tool_call("c1", "async_tool", '{"name":"World"}')]),
                 self._mock_response("Final Answer: Hi!"),
-            ]
+            ],
         )
 
         async def mock_acompletion(*args, **kwargs):
-            return next(responses)
-
-        def mock_completion(*args, **kwargs):
-            return next(responses)
+            return mock_completion(*args, **kwargs)
 
         async def run():
             # crewai routes kickoff_async through either litellm.acompletion or sync
@@ -898,6 +898,11 @@ class TestCrewAIInstrumentor(TestCase):
         self.assertIsNotNone(tool_span)
         self._assert_span_parent(agent_span, server_span)
         self._assert_span_parent(tool_span, agent_span)
+        chat_spans = self._spans("chat gpt-4")
+        self.assertEqual(len(chat_spans), len(sent_tool_defs))
+        for chat_span, sent in zip(chat_spans, sent_tool_defs):
+            self._assert_span_parent(chat_span, agent_span)
+            self._assert_tool_definitions(chat_span, sent)
         self._assert_spans_all_ended()
 
     def test_lite_agent_kickoff_inside_crew_tool(self):
@@ -1106,12 +1111,31 @@ class TestCrewAIInstrumentor(TestCase):
         self._assert_spans_all_ended()
 
     def test_async_task_parenting(self):
+        @tool
+        def lookup_order(order_id: str) -> str:
+            """Look up an order."""
+            return f"{order_id} is in transit."
+
+        @tool
+        def estimate_shipping(weight_kg: float, express: bool = False) -> str:
+            """Estimate the shipping cost of a parcel."""
+            return f"{weight_kg} kg"
+
+        @tool
+        def summarize(points: list[str]) -> str:
+            """Summarize points."""
+            return "; ".join(points)
+
         llm_a = LLM(model="openai/gpt-4", is_litellm=True)
         llm_b = LLM(model="openai/gpt-4", is_litellm=True)
         llm_c = LLM(model="openai/gpt-4", is_litellm=True)
-        agent_a = Agent(role="AsyncTaskA", goal="Complete A", backstory="Async A.", llm=llm_a, tools=[])
-        agent_b = Agent(role="AsyncTaskB", goal="Complete B", backstory="Async B.", llm=llm_b, tools=[])
-        agent_c = Agent(role="AsyncTaskC", goal="Combine results", backstory="Combine.", llm=llm_c, tools=[])
+        for llm in (llm_a, llm_b, llm_c):
+            llm.supports_function_calling = lambda: True
+        agent_a = Agent(role="AsyncTaskA", goal="Complete A", backstory="Async A.", llm=llm_a, tools=[lookup_order])
+        agent_b = Agent(
+            role="AsyncTaskB", goal="Complete B", backstory="Async B.", llm=llm_b, tools=[estimate_shipping]
+        )
+        agent_c = Agent(role="AsyncTaskC", goal="Combine results", backstory="Combine.", llm=llm_c, tools=[summarize])
         task_a = Task(
             description="Complete async task A.",
             expected_output="A.",
@@ -1136,12 +1160,31 @@ class TestCrewAIInstrumentor(TestCase):
             tasks=[task_a, task_b, task_c],
         )
 
-        with patch("litellm.completion", return_value=self._mock_response("Final Answer: Done")):
+        sent_tool_defs = []
+        responses = [self._mock_response("Final Answer: Done") for _ in range(3)]
+        with patch("litellm.completion", side_effect=self._recording_completion(sent_tool_defs, responses)):
             crew.kickoff()
 
         crew_span = self._find_span("invoke_workflow AsyncTaskCrew")
         for role in ("AsyncTaskA", "AsyncTaskB", "AsyncTaskC"):
             self._assert_span_parent(self._find_span(f"invoke_agent {role}"), crew_span)
+        # Tasks A and B run in parallel: each chat span lists the tools its own agent's request sent
+        agent_tool_names = {
+            "AsyncTaskA": ["lookup_order"],
+            "AsyncTaskB": ["estimate_shipping"],
+            "AsyncTaskC": ["summarize"],
+        }
+        agent_roles = {
+            span.context.span_id: span.name.removeprefix("invoke_agent ")
+            for span in self.span_exporter.get_finished_spans()
+            if span.name.startswith("invoke_agent ")
+        }
+        chat_spans = self._spans("chat gpt-4")
+        self.assertEqual(len(chat_spans), len(sent_tool_defs))
+        for chat_span in chat_spans:
+            tool_names = agent_tool_names[agent_roles[chat_span.parent.span_id]]
+            sent = next(defs for defs in sent_tool_defs if [d["name"] for d in defs] == tool_names)
+            self._assert_tool_definitions(chat_span, sent)
         self._assert_spans_all_ended()
 
     def test_multiple_tool_calls(self):
@@ -1164,18 +1207,17 @@ class TestCrewAIInstrumentor(TestCase):
             tasks=[Task(description="Use both tools.", expected_output="Results.", agent=agent)],
         )
 
-        with patch(
-            "litellm.completion",
-            side_effect=[
-                self._mock_response(
-                    tool_calls=[
-                        self._mock_tool_call("c1", "tool_a", '{"value": "1"}'),
-                        self._mock_tool_call("c2", "tool_b", '{"value": "2"}'),
-                    ]
-                ),
-                self._mock_response("Final Answer: Done!"),
-            ],
-        ):
+        sent_tool_defs = []
+        responses = [
+            self._mock_response(
+                tool_calls=[
+                    self._mock_tool_call("c1", "tool_a", '{"value": "1"}'),
+                    self._mock_tool_call("c2", "tool_b", '{"value": "2"}'),
+                ]
+            ),
+            self._mock_response("Final Answer: Done!"),
+        ]
+        with patch("litellm.completion", side_effect=self._recording_completion(sent_tool_defs, responses)):
             crew.kickoff()
 
         agent_span = self._find_span("invoke_agent Parallel")
@@ -1193,7 +1235,210 @@ class TestCrewAIInstrumentor(TestCase):
             if part["type"] == "tool_call"
         ]
         self.assertCountEqual(tool_call_names, ["tool_a", "tool_b"])
+        self.assertEqual(len(chat_spans), len(sent_tool_defs))
+        for chat_span, sent in zip(self._spans("chat gpt-4"), sent_tool_defs):
+            self._assert_tool_definitions(chat_span, sent)
         self._assert_spans_all_ended()
+
+    def test_native_crew_chat_spans_record_each_agents_tools(self):
+        # Two agents with different tools on CrewAI's native OpenAI provider, whose HTTP transport is the only mock.
+        # Each chat span records the tools its own agent's request sent, parameters included, however the crew runs.
+        class TimeSlot(BaseModel):
+            start: str
+            end: str
+
+        class DeliveryWindow(BaseModel):
+            day: Literal["Mon", "Tue", "Wed"]
+            slots: list[TimeSlot]
+
+        class ScheduleDeliveryArguments(BaseModel):
+            order_id: str
+            windows: list[DeliveryWindow]
+
+        @tool
+        def lookup_order(order_id: str) -> str:
+            """Look up an order by its ID."""
+            return f"{order_id} is in transit."
+
+        @tool
+        def cancel_order(order_id: str, reason: Literal["damaged", "late", "other"] = "other") -> str:
+            """Cancel an order."""
+            return f"{order_id} cancelled: {reason}."
+
+        @tool
+        def schedule_delivery(order_id: str, windows: list) -> str:
+            """Schedule delivery windows for an order."""
+            return f"{order_id} scheduled in {len(windows)} windows."
+
+        schedule_delivery.args_schema = ScheduleDeliveryArguments
+
+        @tool
+        def estimate_shipping(weight_kg: float, express: bool = False) -> str:
+            """Estimate the shipping cost of a parcel."""
+            return f"{weight_kg * (2.5 if express else 1.0):.2f} USD"
+
+        agent_tools = {
+            "OrderClerk": [lookup_order, cancel_order],
+            "DeliveryPlanner": [schedule_delivery, estimate_shipping],
+        }
+        # The mock model calls each agent's first tool with these arguments, then answers
+        tool_arguments = {
+            "lookup_order": {"order_id": "A1"},
+            "schedule_delivery": {
+                "order_id": "A1",
+                "windows": [{"day": "Mon", "slots": [{"start": "09:00", "end": "10:00"}]}],
+            },
+        }
+
+        # The tool of a LiteLLM call that an event listener starts when the clerk's first LLM call starts
+        stock_tool = {
+            "type": "function",
+            "function": {
+                "name": "check_stock",
+                "description": "Check the stock of a SKU.",
+                "parameters": {"type": "object", "properties": {"sku": {"type": "string"}}},
+            },
+        }
+
+        for run in ("kickoff", "akickoff", "async_execution", "listener"):
+            with self.subTest(run=run):
+                self.span_exporter.clear()
+                requests = []
+                # With async_execution the agents run in parallel threads: hold each agent's first request until the
+                # other's arrives, so both run at once
+                barrier = threading.Barrier(2, timeout=10) if run == "async_execution" else None
+                held = set()
+
+                def respond(request: httpx.Request) -> httpx.Response:
+                    if request.url.path.endswith("/input_tokens"):
+                        # Recent CrewAI versions count a request's tokens with the Responses API
+                        return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 10})
+                    body = json.loads(request.content)
+                    requests.append(body)
+                    names = [t["function"]["name"] for t in body.get("tools") or []]
+                    if barrier and names[0] not in held:
+                        held.add(names[0])
+                        barrier.wait()
+                    if not any(message.get("role") == "tool" for message in body["messages"]):
+                        function = {"name": names[0], "arguments": json.dumps(tool_arguments[names[0]])}
+                        tool_call = {"id": f"call_{names[0]}", "type": "function", "function": function}
+                        message = {"role": "assistant", "content": None, "tool_calls": [tool_call]}
+                    else:
+                        message = {
+                            "role": "assistant",
+                            "content": "Thought: I now know the final answer\nFinal Answer: Done.",
+                        }
+                    finish_reason = "tool_calls" if "tool_calls" in message else "stop"
+                    return httpx.Response(
+                        200,
+                        json={
+                            "id": "chatcmpl-mock",
+                            "object": "chat.completion",
+                            "created": 1,
+                            "model": body["model"],
+                            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                        },
+                    )
+
+                agents = {}
+                for role, tools in agent_tools.items():
+                    llm = LLM(model="openai/gpt-4o", is_litellm=False)
+                    transport = httpx.MockTransport(respond)
+                    # CrewAI has no public seam for the provider clients; CrewAI 1.11+ made them private attributes
+                    prefix = "_" if hasattr(llm, "_client") else ""
+                    setattr(
+                        llm,
+                        f"{prefix}client",
+                        OpenAI(api_key="fake-key", http_client=httpx.Client(transport=transport)),
+                    )
+                    setattr(
+                        llm,
+                        f"{prefix}async_client",
+                        AsyncOpenAI(api_key="fake-key", http_client=httpx.AsyncClient(transport=transport)),
+                    )
+                    agents[role] = Agent(role=role, goal=f"Act as {role}", backstory=f"{role}.", llm=llm, tools=tools)
+                clerk, planner = agents["OrderClerk"], agents["DeliveryPlanner"]
+                is_async = run == "async_execution"
+                tasks = [
+                    Task(
+                        description="Check order A1.",
+                        expected_output="Its status.",
+                        agent=clerk,
+                        async_execution=is_async,
+                    ),
+                    Task(
+                        description="Schedule delivery of order A1.",
+                        expected_output="A delivery plan.",
+                        agent=planner,
+                        async_execution=is_async,
+                    ),
+                ]
+                if is_async:
+                    # A crew can't end with two async tasks
+                    tasks.append(Task(description="Confirm order A1.", expected_output="A confirmation.", agent=clerk))
+                crew = Crew(name="OrderCrew", agents=list(agents.values()), tasks=tasks)
+                if run == "akickoff":
+                    asyncio.run(crew.akickoff())
+                elif run == "listener":
+                    # CrewAI runs event listeners in a copy of the emitting context, so the listener's call starts
+                    # while the clerk's call is still in context
+                    listener_llm = LLM(model="openai/gpt-4", is_litellm=True)
+                    listener_calls = []
+                    with crewai_event_bus.scoped_handlers(), patch(
+                        "litellm.completion", return_value=self._mock_response("In stock.")
+                    ):
+
+                        @crewai_event_bus.on(LLMCallStartedEvent)
+                        def check_stock(source, event):  # pylint: disable=unused-argument
+                            if source is clerk.llm and not listener_calls:
+                                listener_calls.append(event)
+                                listener_llm.call(
+                                    [{"role": "user", "content": "Check SKU 7."}], tools=[deepcopy(stock_tool)]
+                                )
+
+                        crew.kickoff()
+                        crewai_event_bus.flush()
+                else:
+                    crew.kickoff()
+
+                spans = self.span_exporter.get_finished_spans()
+                agent_spans = {s.context.span_id: s for s in spans if s.name.startswith("invoke_agent ")}
+                chat_spans = [s for s in spans if s.name == "chat gpt-4o"]
+                self.assertEqual(len(chat_spans), len(requests))
+                for chat_span in chat_spans:
+                    role = agent_spans[chat_span.parent.span_id].name.removeprefix("invoke_agent ")
+                    definitions = json.loads(chat_span.attributes[GEN_AI_TOOL_DEFINITIONS])
+                    validate_otel_genai_schema(definitions, "gen-ai-tool-definitions")
+                    self.assertEqual([d["name"] for d in definitions], [t.name for t in agent_tools[role]])
+                    # The request this agent sent. CrewAI's provider rewrites schemas after the chat span records
+                    # them, such as dropping titles and defaults, so compare each property's type
+                    sent = next(
+                        r["tools"] for r in requests if r["tools"][0]["function"]["name"] == definitions[0]["name"]
+                    )
+                    for definition, sent_tool in zip(definitions, sent):
+                        sent_function = sent_tool["function"]
+                        self.assertEqual(definition["description"], sent_function["description"])
+                        self.assertEqual(
+                            {name: prop["type"] for name, prop in definition["parameters"]["properties"].items()},
+                            {name: prop["type"] for name, prop in sent_function["parameters"]["properties"].items()},
+                        )
+                listener_spans = [s for s in spans if s.name == "chat gpt-4"]
+                self.assertEqual(len(listener_spans), 1 if run == "listener" else 0)
+                for listener_span in listener_spans:
+                    self.assertEqual(
+                        json.loads(listener_span.attributes[GEN_AI_TOOL_DEFINITIONS]),
+                        [{"type": "function", **stock_tool["function"]}],
+                    )
+                self.assertEqual(
+                    self._find_span("execute_tool lookup_order").parent.span_id,
+                    self._find_span("invoke_agent OrderClerk").context.span_id,
+                )
+                self.assertEqual(
+                    self._find_span("execute_tool schedule_delivery").parent.span_id,
+                    self._find_span("invoke_agent DeliveryPlanner").context.span_id,
+                )
+                self._assert_spans_all_ended()
 
     def test_native_tool_failure_does_not_end_agent_span(self):
         @tool
@@ -1616,18 +1861,17 @@ class TestCrewAIInstrumentor(TestCase):
         task = Task(description="Greet.", expected_output="Greeting.", agent=agent)
         crew = Crew(name="AsyncCrew", agents=[agent], tasks=[task])
 
-        responses = iter(
+        sent_tool_defs = []
+        mock_completion = self._recording_completion(
+            sent_tool_defs,
             [
                 self._mock_response(tool_calls=[self._mock_tool_call("c1", "async_tool", '{"name":"World"}')]),
                 self._mock_response("Final Answer: Hi!"),
-            ]
+            ],
         )
 
         async def mock_acompletion(*args, **kwargs):
-            return next(responses)
-
-        def mock_completion(*args, **kwargs):
-            return next(responses)
+            return mock_completion(*args, **kwargs)
 
         async def run():
             # crewai routes akickoff through either litellm.acompletion or sync
@@ -1647,31 +1891,41 @@ class TestCrewAIInstrumentor(TestCase):
         self.assertIsNotNone(tool_span)
         self._assert_span_parent(agent_span, crew_span)
         self._assert_span_parent(tool_span, agent_span)
+        chat_spans = self._spans("chat gpt-4")
+        self.assertEqual(len(chat_spans), len(sent_tool_defs))
+        for chat_span, sent in zip(chat_spans, sent_tool_defs):
+            self._assert_span_parent(chat_span, agent_span)
+            self._assert_tool_definitions(chat_span, sent)
         self._assert_spans_all_ended()
 
     def test_async_multiple_agents(self):
+        @tool
+        def lookup_order(order_id: str) -> str:
+            """Look up an order."""
+            return f"{order_id} is in transit."
+
+        @tool
+        def cancel_order(order_id: str, reason: Literal["damaged", "late"] = "late") -> str:
+            """Cancel an order."""
+            return f"{order_id} cancelled: {reason}."
+
         llm1 = LLM(model="openai/gpt-4", is_litellm=True)
         llm1.supports_function_calling = lambda: True
         llm2 = LLM(model="openai/gpt-4", is_litellm=True)
         llm2.supports_function_calling = lambda: True
-        a1 = Agent(role="AsyncA1", goal="G1", backstory="A1.", llm=llm1, tools=[])
-        a2 = Agent(role="AsyncA2", goal="G2", backstory="A2.", llm=llm2, tools=[])
+        a1 = Agent(role="AsyncA1", goal="G1", backstory="A1.", llm=llm1, tools=[lookup_order])
+        a2 = Agent(role="AsyncA2", goal="G2", backstory="A2.", llm=llm2, tools=[cancel_order])
         t1 = Task(description="T1.", expected_output="R1.", agent=a1)
         t2 = Task(description="T2.", expected_output="R2.", agent=a2)
         crew = Crew(name="AsyncMulti", agents=[a1, a2], tasks=[t1, t2])
 
-        responses = iter(
-            [
-                self._mock_response("Final Answer: R1"),
-                self._mock_response("Final Answer: R2"),
-            ]
+        sent_tool_defs = []
+        mock_completion = self._recording_completion(
+            sent_tool_defs, [self._mock_response("Final Answer: R1"), self._mock_response("Final Answer: R2")]
         )
 
         async def mock_acompletion(*args, **kwargs):
-            return next(responses)
-
-        def mock_completion(*args, **kwargs):
-            return next(responses)
+            return mock_completion(*args, **kwargs)
 
         async def run():
             # crewai routes akickoff through either litellm.acompletion or sync
@@ -1690,6 +1944,15 @@ class TestCrewAIInstrumentor(TestCase):
         self.assertIsNotNone(a2_span)
         self._assert_span_parent(a1_span, crew_span)
         self._assert_span_parent(a2_span, crew_span)
+        # each chat span lists the tools its own agent's request sent
+        chat_spans = self._spans("chat gpt-4")
+        self.assertEqual(len(chat_spans), len(sent_tool_defs))
+        for chat_span, agent_span, tool_names in zip(
+            chat_spans, (a1_span, a2_span), (["lookup_order"], ["cancel_order"])
+        ):
+            self._assert_span_parent(chat_span, agent_span)
+            sent = next(defs for defs in sent_tool_defs if [d["name"] for d in defs] == tool_names)
+            self._assert_tool_definitions(chat_span, sent)
         self._assert_spans_all_ended()
 
     def test_concurrent_crews_have_isolated_span_cleanup(self):
@@ -2230,6 +2493,7 @@ class TestCrewAIInstrumentor(TestCase):
 
         class RecursiveOrderArguments(BaseModel):
             order: OrderNode
+            label: str = Field(alias="42")
 
         @tool
         def describe_order_tree(order: dict[str, Any]) -> str:
@@ -2510,22 +2774,19 @@ class TestCrewAIInstrumentor(TestCase):
                     "type": "function",
                     "name": expected_names[index],
                     "description": sent_tool_defs[0][index]["description"],
-                    "parameters": kickoff_tool.args_schema.model_json_schema(),
+                    "parameters": self._non_finite_as_strings(kickoff_tool.args_schema.model_json_schema()),
                 }
             )
+        cap_order_budget_schema = sent_tool_defs[0][tools.index(cap_order_budget)]["parameters"]
+        self.assertEqual(float("inf"), cap_order_budget_schema["properties"]["limit"]["default"])
         self._assert_tool_definitions(crew_span, expected_definitions)
         self._assert_tool_definitions(agent_span, expected_definitions)
         chat_spans = self._spans(f"chat {model_id}")
         self.assertEqual(len(chat_spans), len(sent_tool_defs))
         self.assertEqual(len(llm_events), len(sent_tool_defs))
-        budget_tool_index = tools.index(cap_order_budget)
         for index, chat_span in enumerate(chat_spans):
-            expected_request = deepcopy(sent_tool_defs[index])
-            budget_parameters = llm_events[index].tools[budget_tool_index]["function"]["parameters"]
-            if isinstance(budget_parameters["properties"]["limit"], str):
-                # repr(inf) is not a Python literal: retain the tool's identity without its parameters.
-                expected_request[budget_tool_index].pop("parameters")
-            self._assert_tool_definitions(chat_span, expected_request)
+            # The tools as sent, with cap_order_budget's inf default written as "Infinity"
+            self._assert_tool_definitions(chat_span, self._non_finite_as_strings(sent_tool_defs[index]))
 
         self._assert_span_attributes(
             spans,
@@ -2698,9 +2959,27 @@ class TestCrewAIInstrumentor(TestCase):
     def _assert_tool_definitions(self, span: ReadableSpan, expected: list) -> None:
         self.assertIsNotNone(span)
         self.assertIn(GEN_AI_TOOL_DEFINITIONS, span.attributes)
-        definitions = json.loads(span.attributes[GEN_AI_TOOL_DEFINITIONS])
+        # Strict JSON: json.loads would otherwise accept Infinity and NaN
+        definitions = json.loads(span.attributes[GEN_AI_TOOL_DEFINITIONS], parse_constant=self._reject_json_constant)
         validate_otel_genai_schema(definitions, "gen-ai-tool-definitions")
         self.assertEqual(definitions, expected)
+
+    @staticmethod
+    def _reject_json_constant(constant: str) -> None:
+        raise ValueError(f"{constant} is not valid JSON")
+
+    @staticmethod
+    def _non_finite_as_strings(value: Any) -> Any:
+        # value with inf and nan written as "Infinity", "-Infinity" and "NaN", as span JSON holds them
+        if isinstance(value, dict):
+            return {k: TestCrewAIInstrumentor._non_finite_as_strings(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [TestCrewAIInstrumentor._non_finite_as_strings(item) for item in value]
+        if isinstance(value, float) and value != value:
+            return "NaN"
+        if value in (float("inf"), float("-inf")):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
 
     def _find_span(self, name_contains: str) -> Optional[ReadableSpan]:
         return next((s for s in self.span_exporter.get_finished_spans() if name_contains in s.name), None)
