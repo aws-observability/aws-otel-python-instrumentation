@@ -79,3 +79,18 @@ def test_installed_bootstrap_names_its_upstream_commit_and_patches(payload):
     assert upstream["UPSTREAM_PATH"] in header
     for patch_file in sorted((TOOL_DIRECTORY / "patches").glob("*.patch")):
         assert f"#   {patch_file.name}\n" in header, patch_file.name
+
+
+def test_installs_the_hooks_with_the_payloads_distro_version(payload):
+    hooks = (payload / "_adot_hooks.py").read_text()
+    source = (TOOL_DIRECTORY / "adot_hooks.py").read_text()
+    assert hooks == source.replace('SDK_VERSION = "unknown"  # sdk-version', 'SDK_VERSION = "0.23.0"  # sdk-version')
+
+
+def test_refuses_a_payload_without_exactly_one_distro(payload):
+    shutil.rmtree(payload / "aws_opentelemetry_distro-0.23.0.dist-info")
+    result = subprocess.run(
+        ["bash", str(TOOL_DIRECTORY / "build.sh"), str(payload)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode != 0
+    assert "expected exactly one aws_opentelemetry_distro .dist-info, found 0" in result.stderr
