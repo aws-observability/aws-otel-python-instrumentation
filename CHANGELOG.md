@@ -11,8 +11,14 @@ For any change that affects end users of this package, please add an entry under
 If your change does not need a CHANGELOG entry, add the "skip changelog" label to your PR.
 
 ## Unreleased
+- fix(crewai): record `gen_ai.tool.definitions` on chat spans from the tools CrewAI sends, not the serialized copy in
+  `LLMCallStartedEvent.tools`.
+  ([#996](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/996))
 - fix(langchain): record each tool call once when it appears in both message content and the tool call list
   ([#968](https://github.com/aws-observability/aws-otel-python-instrumentation/issues/968))
+- fix: the operator auto-instrumentation image skips auto-instrumentation instead of breaking the application when it
+  cannot start safely, for example on Python older than 3.10, using the OpenTelemetry Packaging bootstrap
+  ([#986](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/986))
 
 ## v0.24.0 - 2026-11-20
 - fix(langchain): report `stop` / `tool_call` / `length` instead of the raw Responses API status (`completed`)

@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # pylint: disable=too-many-lines
 
-import ast
 import hashlib
 import re
 import sys
 import unicodedata
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
@@ -86,6 +86,9 @@ if TYPE_CHECKING:
     from crewai.tools.tool_usage import ToolUsage
     from crewai.types.usage_metrics import UsageMetrics
 
+# The call ID and tools of the LLM call emitting its started event
+_llm_call_tools: ContextVar[Optional[Tuple[str, Optional[list]]]] = ContextVar("crewai_llm_call_tools", default=None)
+
 
 @dataclass
 class _SpanEntry:
@@ -122,6 +125,33 @@ class _EventBusEmitWrapper:
         return result
 
 
+class _EmitCallStartedEventWrapper:
+    """Wrapper for BaseLLM._emit_call_started_event that keeps the tools the LLM call sends."""
+
+    # BaseLLM._emit_call_started_event builds LLMCallStartedEvent with tools=to_serializable(tools), which replaces
+    # values two levels inside each tool's parameters with repr(). That can't always be reversed: since CrewAI 1.15.46
+    # an authored string such as the pattern "[a-z]+" and a repr() of a list look alike. Our event handler runs
+    # synchronously inside the method (see _EventBusEmitWrapper), so it reads the tools as sent instead.
+
+    # CrewAI runs event listeners in a copy of the emitting context, so an LLM call a listener starts sees these tools
+    # too: the call ID tells them apart.
+
+    def __call__(self, wrapped, instance, args, kwargs) -> Any:
+        try:
+            from crewai.llms.base_llm import get_current_call_id  # pylint: disable=import-outside-toplevel
+
+            call_id = get_current_call_id()
+        except Exception:  # pylint: disable=broad-exception-caught
+            # Without the call ID, keep nothing: chat spans fall back to LLMCallStartedEvent.tools
+            return wrapped(*args, **kwargs)
+        tools = kwargs["tools"] if "tools" in kwargs else args[1] if len(args) > 1 else None
+        token = _llm_call_tools.set((call_id, tools))
+        try:
+            return wrapped(*args, **kwargs)
+        finally:
+            _llm_call_tools.reset(token)
+
+
 class OpenTelemetryEventHandler:
 
     def __init__(self, tracer: trace.Tracer) -> None:  # pylint: disable=too-many-locals
@@ -152,6 +182,7 @@ class OpenTelemetryEventHandler:
         )
 
         self._tracer = tracer
+        self.keeps_llm_call_tools = False
         # a map of every event's id to its span. If the event does not
         # create a span, then it's mapped to the span created by its nearest ancestor event
         self._event_id_to_span = DictWithLock()
@@ -980,11 +1011,19 @@ class OpenTelemetryEventHandler:
                         return OpenTelemetryEventHandler._normalize_tool_description(desc)
         return None
 
-    @staticmethod
-    def _llm_call_tool_definitions(event: "LLMCallStartedEvent") -> list:
-        # event.tools has the tools sent on this call, in OpenAI function format
+    def _llm_call_tool_definitions(self, event: "LLMCallStartedEvent") -> list:
+        # The tools sent on this call, in OpenAI function format. When BaseLLM._emit_call_started_event built this
+        # event, _EmitCallStartedEventWrapper kept its tools argument: event.tools is only a serialized copy of it.
+        call_id, tools = _llm_call_tools.get() or (None, None)
+        with_parameters = True
+        if call_id is None or call_id != getattr(event, "call_id", None):
+            # Some other code built this event. In CrewAI 1.10.0 to 1.15.50 that is only LLM.call and LLM.acall before
+            # 1.14.7, which set event.tools to the tools themselves. But if the wrapper isn't installed, this event may
+            # come from _emit_call_started_event after all, so leave out parameters rather than guess.
+            tools = getattr(event, "tools", None)
+            with_parameters = self.keeps_llm_call_tools
         tool_defs = []
-        for tool in getattr(event, "tools", None) or []:
+        for tool in tools or []:
             function = get_value(tool, "function") or {}
             if not (name := get_value(function, "name")):
                 continue
@@ -992,7 +1031,7 @@ class OpenTelemetryEventHandler:
             if description := get_value(function, "description"):
                 tool_def["description"] = description
             parameters = OpenTelemetryEventHandler._normalize_tool_parameters(get_value(function, "parameters"))
-            if parameters is not None:
+            if with_parameters and parameters is not None:
                 tool_def["parameters"] = parameters
             tool_defs.append(tool_def)
         return tool_defs
@@ -1015,82 +1054,14 @@ class OpenTelemetryEventHandler:
         return defs
 
     @staticmethod
-    def _normalize_tool_parameters(  # pylint: disable=too-many-branches
-        parameters: Any,
-    ) -> Optional[Dict[str, Any]]:
+    def _normalize_tool_parameters(parameters: Any) -> Optional[Dict[str, Any]]:
         # A tool's parameters as a JSON schema, from its Pydantic args_schema or a schema dictionary
         if isinstance(parameters, type) and hasattr(parameters, "model_json_schema"):
             try:
-                parameters = parameters.model_json_schema()
+                return parameters.model_json_schema()
             except Exception:  # pylint: disable=broad-exception-caught
                 return None
-        if not isinstance(parameters, dict):
-            return None
-        # CrewAI passes LLMCallStartedEvent.tools through to_serializable(max_depth=5), which replaces every value two
-        # levels inside the schema with its repr(). Detect strings where JSON Schema requires schemas or collections;
-        # schemas can use references, composition, or additionalProperties without defining properties.
-        # Authored strings in intact schemas (for example enum values) must not be interpreted as Python literals.
-        serialized = False
-        for key in (
-            "properties",
-            "patternProperties",
-            "$defs",
-            "definitions",
-            "dependentSchemas",
-            "allOf",
-            "anyOf",
-            "oneOf",
-            "prefixItems",
-        ):
-            schemas = parameters.get(key)
-            if isinstance(schemas, dict):
-                schema_values = schemas.values()
-            elif isinstance(schemas, list):
-                schema_values = schemas
-            else:
-                continue
-
-            if any(isinstance(schema_value, str) for schema_value in schema_values):
-                serialized = True
-                break
-        for key in ("additionalProperties", "unevaluatedProperties", "items", "contains", "not", "if", "then", "else"):
-            schema = parameters.get(key)
-            if isinstance(schema, dict):
-                schema_type = schema.get("type")
-                serialized = (
-                    serialized
-                    or (isinstance(schema_type, str) and schema_type.startswith(("'", '"')))
-                    or any(
-                        isinstance(schema.get(field), str)
-                        for field in (
-                            "properties",
-                            "patternProperties",
-                            "$defs",
-                            "definitions",
-                            "dependentSchemas",
-                            "allOf",
-                            "anyOf",
-                            "oneOf",
-                            "prefixItems",
-                            "required",
-                            "enum",
-                        )
-                    )
-                )
-        if not serialized:
-            return parameters
-        # literal_eval reverses repr() for JSON values. Unrecoverable values, such as inf or nan, drop parameters.
-        restored = {}
-        try:
-            for key, value in parameters.items():
-                if isinstance(value, dict):  # e.g. properties: each property's schema is a repr() string
-                    value = {k: ast.literal_eval(v) for k, v in value.items()}
-                elif isinstance(value, list):  # e.g. required: each name is a repr() string
-                    value = [ast.literal_eval(v) for v in value]
-                restored[key] = value  # any other value, e.g. type, was never serialized
-        except Exception:  # pylint: disable=broad-exception-caught
-            return None
-        return restored
+        return parameters if isinstance(parameters, dict) else None
 
     @staticmethod
     def _normalize_tool_name(name: str, used_names: Optional[set[str]] = None) -> str:
