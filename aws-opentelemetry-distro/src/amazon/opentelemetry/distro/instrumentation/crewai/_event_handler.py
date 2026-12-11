@@ -188,6 +188,8 @@ class OpenTelemetryEventHandler:
         self._event_id_to_span = DictWithLock()
         # maps each task or agent ID to the started event ID of its unfinished LLM call
         self._task_or_agent_id_to_started_llm_event_id = DictWithLock()
+        # maps id() of a ToolUsage that will retry a failed tool call to the started event ID of that call's span
+        self._retrying_tool_usage_id_to_started_event_id = DictWithLock()
         self._event_type_handlers: Dict[type, Any] = {
             CrewKickoffStartedEvent: self._on_crew_start,
             CrewKickoffCompletedEvent: self._on_crew_completed,
@@ -471,6 +473,12 @@ class OpenTelemetryEventHandler:
         )
 
     def _on_tool_start(self, source: "ToolUsage", event: "ToolUsageStartedEvent") -> None:
+        # a retry of a failed tool call continues the span started by the first attempt
+        if retried_started_event_id := self._retrying_tool_usage_id_to_started_event_id.pop(id(source)):
+            if retried_entry := self._event_id_to_span.pop(retried_started_event_id):
+                self._event_id_to_span.put(event.event_id, retried_entry)
+                return
+
         tool_name = event.tool_name
         span_name = (
             f"{GenAiOperationNameValues.EXECUTE_TOOL.value} {tool_name}"
@@ -516,10 +524,26 @@ class OpenTelemetryEventHandler:
             attrs[GEN_AI_TOOL_CALL_RESULT] = to_tool_attribute_value(output)
         self._end_span(event.started_event_id, attrs)
 
-    def _on_tool_error(
-        self, source: "ToolUsage", event: "ToolUsageErrorEvent"
-    ) -> None:  # pylint: disable=unused-argument
+    def _on_tool_error(self, source: "ToolUsage", event: "ToolUsageErrorEvent") -> None:
+        if self._tool_usage_will_retry(source, event) and self._event_id_to_span.get(event.started_event_id):
+            # keep the span open so it covers every attempt; the last attempt's finished or error event ends it
+            self._retrying_tool_usage_id_to_started_event_id.put(id(source), event.started_event_id)
+            return
         self._end_span(event.started_event_id, error=event.error)
+
+    @staticmethod
+    def _tool_usage_will_retry(source: Any, event: "ToolUsageErrorEvent") -> bool:
+        # When a tool raises, ToolUsage (used by the ReAct text tool path) emits ToolUsageErrorEvent, then
+        # increments _run_attempts and calls use() again with the same tool call while _run_attempts is at most
+        # _max_parsing_attempts. Every attempt emits its own started and error events, but the LLM asked for (and
+        # receives the result of) only one tool call. The error event's run_attempts is the failed attempt's number.
+        from crewai.tools.tool_usage import ToolUsage  # pylint: disable=import-outside-toplevel
+
+        if not isinstance(source, ToolUsage):
+            return False
+        run_attempts = getattr(event, "run_attempts", None)
+        max_attempts = getattr(source, "_max_parsing_attempts", None)
+        return isinstance(run_attempts, int) and isinstance(max_attempts, int) and run_attempts < max_attempts
 
     def _on_llm_start(self, source: "BaseLLM", event: "LLMCallStartedEvent") -> None:
         attributes: Dict[str, Any] = {
@@ -800,6 +824,9 @@ class OpenTelemetryEventHandler:
         )
         removed_event_ids = {event_id for event_id, _entry in removed_span_entries}
         self._task_or_agent_id_to_started_llm_event_id.pop_items_if_matches(
+            lambda _, event_id: event_id in removed_event_ids
+        )
+        self._retrying_tool_usage_id_to_started_event_id.pop_items_if_matches(
             lambda _, event_id: event_id in removed_event_ids
         )
         for _, entry in reversed(removed_span_entries):

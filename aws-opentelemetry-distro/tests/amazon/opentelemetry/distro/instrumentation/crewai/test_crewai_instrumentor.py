@@ -1722,7 +1722,79 @@ class TestCrewAIInstrumentor(TestCase):
 
         self.assertIsNotNone(self._find_span("invoke_workflow ToolErrCrew"))
         self.assertIsNotNone(self._find_span("invoke_agent ToolErr"))
+        tool_spans = self._spans("execute_tool bad_tool")
+        self.assertEqual(len(tool_spans), 1)
+        self.assertEqual(tool_spans[0].status.status_code, StatusCode.ERROR)
         self._assert_spans_all_ended()
+
+    def test_text_tool_failure_retries_share_one_span(self):
+        # With text tool calling, CrewAI's ToolUsage runs a tool that raises again (up to 3 attempts), emitting
+        # started and error events for each attempt. The LLM asked for one tool call, so there is one tool span.
+        invocations = []
+
+        @tool
+        def bad_tool(value: str) -> str:
+            """A tool that fails."""
+            invocations.append(value)
+            raise ValueError(f"Tool failed: {value}")
+
+        for use_async in (False, True):  # akickoff goes through ToolUsage._ause, a separate retry loop
+            with self.subTest(use_async=use_async):
+                self.span_exporter.clear()
+                invocations.clear()
+                self._kickoff_text_tool_crew(bad_tool, use_async)
+
+                self.assertGreater(len(invocations), 1, "CrewAI did not retry the failed tool call")
+                (tool_span,) = self._spans("execute_tool bad_tool")
+                self.assertEqual(tool_span.status.status_code, StatusCode.ERROR)
+                self.assertEqual(tool_span.status.description, "Tool failed: x")
+                self.assertEqual(tool_span.attributes[ERROR_TYPE], "ValueError")
+                self._assert_span_parent(tool_span, self._find_span("invoke_agent TextToolErr"))
+                self._assert_spans_all_ended()
+
+    def test_text_tool_retry_success_ends_span_ok(self):
+        invocations = []
+
+        @tool
+        def flaky_tool(value: str) -> str:
+            """A tool that fails before it succeeds."""
+            invocations.append(value)
+            # each ToolUsage attempt invokes the tool twice (with filtered, then unfiltered arguments) before it
+            # reports the error, so failing twice fails only the first attempt
+            if len(invocations) <= 2:
+                raise ValueError("temporarily unavailable")
+            return f"ok:{value}"
+
+        self._kickoff_text_tool_crew(flaky_tool)
+
+        self.assertEqual(len(invocations), 3)
+        (tool_span,) = self._spans("execute_tool flaky_tool")
+        self.assertEqual(tool_span.status.status_code, StatusCode.OK)
+        self.assertNotIn(ERROR_TYPE, tool_span.attributes)
+        self.assertIn("ok:x", tool_span.attributes[GEN_AI_TOOL_CALL_RESULT])
+        self._assert_spans_all_ended()
+
+    def _kickoff_text_tool_crew(self, crew_tool: Any, use_async: bool = False) -> None:
+        # one ReAct (text) tool call to crew_tool with {"value": "x"}, then a final answer
+        llm = LLM(model="openai/gpt-4", is_litellm=True)
+        llm.supports_function_calling = lambda: False
+        agent = Agent(role="TextToolErr", goal="Use the tool", backstory="Agent.", llm=llm, tools=[crew_tool])
+        task = Task(description="Use the tool.", expected_output="Result.", agent=agent)
+        crew = Crew(name="TextToolErrCrew", agents=[agent], tasks=[task])
+        action = f'Thought: I should use the tool.\nAction: {crew_tool.name}\nAction Input: {{"value": "x"}}'
+        responses = iter([self._mock_response(action), self._mock_response("Final Answer: Done.")])
+
+        async def mock_acompletion(*args, **kwargs):
+            return next(responses)
+
+        # crewai routes akickoff through either litellm.acompletion or sync litellm.completion, so patch both
+        with patch("litellm.completion", side_effect=lambda *args, **kwargs: next(responses)), patch(
+            "litellm.acompletion", side_effect=mock_acompletion
+        ):
+            if use_async:
+                asyncio.run(crew.akickoff())
+            else:
+                crew.kickoff()
 
     def test_large_message_payloads(self):
         @tool
@@ -2890,6 +2962,11 @@ class TestCrewAIInstrumentor(TestCase):
             len(self.instrumentor._handler._task_or_agent_id_to_started_llm_event_id._data),
             0,
             "Leaked entries in task_or_agent_id_to_started_llm_event_id map",
+        )
+        self.assertEqual(
+            len(self.instrumentor._handler._retrying_tool_usage_id_to_started_event_id._data),
+            0,
+            "Leaked entries in retrying_tool_usage_id_to_started_event_id map",
         )
 
     def _assert_tool_definitions(self, span: ReadableSpan, expected: list) -> None:
