@@ -9,10 +9,12 @@
  # sys is imported as a module, unlike everything else here, because
  # _log_cannot_auto_instrument_warning probes it with hasattr: sys.argv is
  # absent under some embedded interpreters, where "from sys import argv" would
-@@ -238,6 +238,34 @@
+@@ -236,8 +236,76 @@
+     environ["PYTHON_AUTO_INSTRUMENTATION_AGENT_PATH_PREFIX"] = ""
+ 
      path[:] = [entry for entry in path if normpath(entry) != normalized_site]
- 
- 
++
++
 +def _adot_general_libraries_last(current_site):
 +    # ADOT patch 0006: general libraries after the application's. Our SDK imports private copies of its general
 +    # libraries (<site>/_adot_private, made by build.sh), so the versions the application gets do not matter to it.
@@ -28,15 +30,55 @@
 +    path[:] = [entry for entry in path if normpath(entry) != normalized_deps]
 +    path.append(deps)
 +    _log_debug("using general libraries from {}, after the application's".format(deps))
+ 
+ 
++class _AdotOpentelemetryPath(object):
++    # ADOT patch 0006: the opentelemetry namespace's __path__. Python recomputes a namespace package's path whenever
++    # sys.path changes, so an application that moves its own site-packages forward later would get every
++    # opentelemetry module not imported yet from its own copies, next to ours. This path keeps the directories found
++    # before initialization first, in their order (the bundle's ahead of site-packages), and adds the ones that appear
++    # later, looked up on every import: Python puts the script's directory on sys.path only after this file ran, and an
++    # application can ship opentelemetry packages of its own there (opentelemetry-semantic-conventions-ai).
++
++    def __init__(self, pinned):
++        self._pinned = list(pinned)
++
++    def _entries(self):
++        entries = list(self._pinned)
++        seen = set(normpath(entry) for entry in entries)
++        for entry in path:
++            if not isinstance(entry, str):
++                continue
++            candidate = join(entry or ".", "opentelemetry")
++            if normpath(candidate) not in seen and isdir(candidate):
++                seen.add(normpath(candidate))
++                entries.append(candidate)
++        return entries
++
++    def __iter__(self):
++        return iter(self._entries())
++
++    def __len__(self):
++        return len(self._entries())
++
++    def __getitem__(self, index):
++        return self._entries()[index]
++
++    def __contains__(self, item):
++        return item in self._entries()
++
++    def __repr__(self):
++        return "_AdotOpentelemetryPath({!r})".format(self._entries())
 +
 +
 +def _adot_pin_opentelemetry_namespace():
-+    # ADOT patch 0006: opentelemetry is a namespace package, whose __path__ is recomputed whenever sys.path changes.
-+    # An application that later moves its own site-packages forward would then get every opentelemetry module not
-+    # imported yet from its own copies, next to ours. Pinned to what it is now, with this site first.
++    # ADOT patch 0006: see _AdotOpentelemetryPath. Only a namespace package's path moves with sys.path.
 +    try:
 +        import opentelemetry
-+        opentelemetry.__path__ = list(opentelemetry.__path__)
++        if getattr(opentelemetry, "__file__", None) is None:
++            opentelemetry.__path__ = _AdotOpentelemetryPath(opentelemetry.__path__)
++        else:
++            opentelemetry.__path__ = list(opentelemetry.__path__)
 +    except Exception as e:
 +        _log_debug("cannot pin the opentelemetry namespace: {}: {}".format(type(e).__name__, e))
 +
@@ -44,7 +86,7 @@
  def _normalized_package_name(name):
      # PEP 503: runs of "-", "_" and "." collapse to a single "-", lowercased.
      # importlib.metadata normalizes the name a distribution is looked up by, but
-@@ -574,6 +602,7 @@
+@@ -574,6 +642,7 @@
      _log_debug("checking for dependency conflicts")
  
      path.insert(site_index, current_site)
@@ -52,7 +94,7 @@
  
      version_conflicts = {}
      requirements_to_check = _read_all_dependencies()
-@@ -595,6 +624,8 @@
+@@ -595,6 +664,8 @@
              _log_debug("importing and initializing the Python auto-instrumentation now")
              # ADOT patch 0005: record the state initialization starts from, so that a failure can return to it.
              _adot_hook("before_initialize")

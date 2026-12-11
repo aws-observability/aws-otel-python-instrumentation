@@ -262,6 +262,29 @@ def test_application_pinning_urllib3_1_26_keeps_it_and_is_instrumented(real_payl
     assert "[aws-instrumentation]" not in stderr
 
 
+# Reported in review: Python puts the script's directory on sys.path only after sitecustomize ran, so pinning the
+# opentelemetry namespace to the path it had then hid the opentelemetry packages an application ships in its own
+# directory (opentelemetry-semantic-conventions-ai, installed with the application's code).
+def test_application_directory_keeps_its_own_opentelemetry_packages(real_payload, tmp_path):
+    application = tmp_path / "application"
+    package = application / "opentelemetry" / "semconv_ai"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("SOURCE = 'application'\n")
+    script = (
+        "import json, opentelemetry.semconv_ai as semconv_ai, opentelemetry.trace as trace; "
+        "print('STATE ' + json.dumps([semconv_ai.SOURCE, trace.__file__]))"
+    )
+    state, _ = run_python(
+        operator_pythonpath(real_payload),
+        {"OTEL_TRACES_EXPORTER": "none", "OTEL_METRICS_EXPORTER": "none", "OTEL_LOGS_EXPORTER": "none"},
+        script=script,
+        cwd=application,
+    )
+    assert state[0] == "application"
+    # Our OpenTelemetry modules still come first.
+    assert state[1].startswith(str(real_payload) + "/")
+
+
 def test_application_moving_its_packages_forward_later_keeps_our_opentelemetry(real_payload, tmp_path):
     # ADOT patch 0006 pins the opentelemetry namespace: an application that puts its own site-packages first after
     # startup would otherwise get every opentelemetry module not imported yet from its own copies.

@@ -7,6 +7,7 @@ The record and variable tests use the small fake payload from conftest. The tear
 ships (the real ADOT distro, SDK and instrumentations), because what they check is that everything those start is
 undone."""
 
+import ast
 import logging
 import os
 import re
@@ -22,6 +23,7 @@ from conftest import (
     AUTO_INSTRUMENTATION,
     CONTAINER,
     OPERATOR_ENV,
+    TOOL_DIRECTORY,
     failing_instrumentor_site,
     operator_environment,
     operator_pythonpath,
@@ -29,6 +31,7 @@ from conftest import (
     read_records,
     run_in_container,
     run_python,
+    write_distribution,
 )
 
 # Interpreters older than the payload supports, which the operator injects into just the same.
@@ -252,6 +255,41 @@ def test_record_that_cannot_be_written_changes_no_decision(payload):
     assert state["pythonpath"] == ""
 
 
+# Reported in review: the record is opened and locked before the application's first line, so a record file that
+# blocks (a FIFO, a lock another process keeps) hung every new Python process in the container.
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+def test_record_file_that_is_a_fifo_does_not_block_startup(payload):
+    (payload / ".results").mkdir()
+    os.mkfifo(payload / ".results" / "app")
+    _narrow_allowlist(payload)
+    state, stderr = run_python(operator_pythonpath(payload), {CONTAINER: "k8s.container.name=app"}, timeout=30)
+    assert not state["initialized"]
+    assert "reason=python_version_unsupported" in stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs fcntl")
+def test_record_file_another_process_keeps_locked_does_not_block_startup(payload):
+    record = payload / ".results" / "app"
+    record.parent.mkdir()
+    record.write_text("")
+    holder = subprocess.Popen(  # pylint: disable=consider-using-with
+        [sys.executable, "-c", "import fcntl, os, sys, time; descriptor = os.open(sys.argv[1], os.O_RDWR); "
+         "fcntl.flock(descriptor, fcntl.LOCK_EX); print('locked', flush=True); time.sleep(120)", str(record)],
+        stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        _narrow_allowlist(payload)
+        started = time.time()
+        state, stderr = run_python(operator_pythonpath(payload), {CONTAINER: "k8s.container.name=app"}, timeout=30)
+        assert time.time() - started < 10
+        assert not state["initialized"]
+        assert "reason=python_version_unsupported" in stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
 @pytest.mark.skipif(
     os.environ.get("RUN_DOCKER_TESTS") != "1" or shutil.which("docker") is None,
     reason="starts python:<version>-slim containers; set RUN_DOCKER_TESTS=1",
@@ -347,6 +385,31 @@ def test_skip_without_the_list_keeps_the_customers_own_values(payload):
         assert environ[name] == value
 
 
+# Reported in review: a customer whose own OpenTelemetry uses exactly the operator's default propagators lost the
+# variable on a skip. Removed, it is only when the application could not load one of them: left behind, a propagator
+# it lacks breaks its own OpenTelemetry ("Propagator b3 not found").
+def test_skip_without_the_list_keeps_propagators_the_application_can_load(payload, tmp_path):
+    application = tmp_path / "application-site-packages"
+    write_distribution(application, "opentelemetry_api-1.45.2", "opentelemetry-api", "1.45.2")
+    write_distribution(application, "opentelemetry_propagator_aws_xray-1.0.2", "opentelemetry-propagator-aws-xray",
+                       "1.0.2")  # fmt: skip
+    (application / "opentelemetry_api-1.45.2.dist-info" / "entry_points.txt").write_text(
+        "[opentelemetry_propagator]\ntracecontext = opentelemetry.trace.propagation:X\n"
+        "baggage = opentelemetry.baggage.propagation:X\n"
+    )
+    (application / "opentelemetry_propagator_aws_xray-1.0.2.dist-info" / "entry_points.txt").write_text(
+        "[opentelemetry_propagator]\nxray = opentelemetry.propagators.aws:AwsXRayPropagator\n"
+    )
+    _narrow_allowlist(payload)
+    environ, _ = run_python(
+        operator_pythonpath(payload) + os.pathsep + str(application),
+        {"OTEL_PROPAGATORS": "tracecontext,baggage,xray", "OTEL_PYTHON_DISTRO": "aws_distro"},
+        script=_environment_script(),
+    )
+    assert environ["OTEL_PROPAGATORS"] == "tracecontext,baggage,xray"
+    assert "OTEL_PYTHON_DISTRO" not in environ
+
+
 def test_inject_keeps_the_operator_variables(payload):
     environ, _ = run_python(
         operator_pythonpath(payload),
@@ -360,12 +423,14 @@ def test_inject_keeps_the_operator_variables(payload):
 # Teardown after a failed initialization, on the payload the image ships
 
 
-def _run_application(payload, receiver, tmp_path, fail, script=APPLICATION_STATE_SCRIPT, extra_env=None):
+def _run_application(
+    payload, receiver, tmp_path, fail, script=APPLICATION_STATE_SCRIPT, extra_env=None, site=None
+):  # pylint: disable=too-many-arguments
     # The failing instrumentor sits after the payload, where an application's site-packages are, so that its entry
-    # point loads last.
+    # point loads last. ``site`` is that site-packages, prepared by the test.
     pythonpath = operator_pythonpath(payload)
     if fail:
-        pythonpath += os.pathsep + str(failing_instrumentor_site(tmp_path))
+        pythonpath += os.pathsep + str(site or failing_instrumentor_site(tmp_path))
     environment = operator_environment(receiver)
     environment["TEST_PAYLOAD"] = str(payload)
     if fail:
@@ -429,6 +494,163 @@ def test_failed_initialization_is_undone(real_payload, receiver, tmp_path):
     record = _only_record(real_payload)
     assert record["reason"] == "init_failed"
     assert set(record["env_removed"].split(",")) == set(OPERATOR_ENV) | {CONTAINER}
+
+
+def _add_instrumentation(site, name, source):
+    """An instrumentation package of the application's, loaded through its entry point like the failing one."""
+    dist_info = site / f"opentelemetry_instrumentation_{name}-1.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: opentelemetry-instrumentation-{name}\nVersion: 1.0\n\n"
+    )
+    (dist_info / "entry_points.txt").write_text(
+        f"[opentelemetry_instrumentor]\n{name} = opentelemetry.instrumentation.{name}:Instrumentor\n"
+    )
+    package = site / "opentelemetry" / "instrumentation" / name
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(
+        "from opentelemetry.instrumentation.instrumentor import BaseInstrumentor\n"
+        + source
+        + "\nclass Instrumentor(BaseInstrumentor):\n"
+        "    def instrumentation_dependencies(self):\n        return []\n\n"
+        "    def _instrument(self, **kwargs):\n        loaded()\n\n"
+        "    def _uninstrument(self, **kwargs):\n        pass\n"
+    )
+
+
+# Reported in review: six registers an import hook for six.moves when it is first imported, which initialization does
+# in an application with boto3 (botocore imports it). Restoring the import hooks from before initialization dropped
+# six's while six stayed imported, so the application crashed on "import six.moves.urllib" after any failed
+# initialization, a configuration typo such as OTEL_BSP_MAX_QUEUE_SIZE=0 included.
+def test_failed_initialization_keeps_the_import_hooks_of_the_applications_libraries(real_payload, receiver, tmp_path):
+    site = failing_instrumentor_site(tmp_path)
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--quiet", "--target", str(site), "six==1.17.0"],
+        check=True, capture_output=True, text=True,
+    )  # fmt: skip
+    _add_instrumentation(site, "aa_imports_six", "def loaded():\n    import six  # noqa: F401\n")
+    script = APPLICATION_STATE_SCRIPT.replace('print("STATE "', 'import six.moves.urllib  # noqa: F401\nprint("STATE "')
+    state, stderr, _ = _run_application(real_payload, receiver, tmp_path, fail=True, script=script, site=site)
+    assert "reason=init_failed" in stderr
+    assert "_SixMetaPathImporter" in state["meta_path"]
+    assert "ServiceEventsMetaPathFinder" not in state["meta_path"]
+    assert state["threads"] == ["MainThread"]
+
+
+# Found with the crash demo after the six report: the same holds for every process-wide change a library of the
+# application's makes when initialization imports it. Restoring the environment, sys.path, the root logging handlers
+# and the exception hook from before initialization undid those too, while the library stayed imported and believed
+# itself configured.
+APPLICATION_LIBRARY = """
+import logging, os, sys
+os.environ["APPLICATION_LIBRARY_CONFIGURED"] = "1"
+sys.path.append("/application-library-extra")
+handler = logging.NullHandler()
+handler.set_name("application-library")
+logging.getLogger().addHandler(handler)
+_previous = sys.excepthook
+def application_library_excepthook(*args):
+    return _previous(*args)
+sys.excepthook = application_library_excepthook
+"""
+
+
+def test_failed_initialization_keeps_what_the_applications_libraries_changed(real_payload, receiver, tmp_path):
+    site = failing_instrumentor_site(tmp_path)
+    (site / "application_library.py").write_text(APPLICATION_LIBRARY)
+    _add_instrumentation(site, "aa_imports_a_library", "def loaded():\n    import application_library  # noqa: F401\n")
+    script = APPLICATION_STATE_SCRIPT.replace(
+        'print("STATE "',
+        'state_kept = [os.environ.get("APPLICATION_LIBRARY_CONFIGURED") == "1", '
+        '"/application-library-extra" in sys.path, '
+        '"application-library" in [h.get_name() for h in logging.getLogger().handlers], '
+        'getattr(sys.excepthook, "__name__", "") == "application_library_excepthook"]\n'
+        'print("STATE "',
+    ).replace('"environ": dict(os.environ),', '"environ": dict(os.environ), "state_kept": state_kept,')
+    state, stderr, _ = _run_application(real_payload, receiver, tmp_path, fail=True, script=script, site=site)
+    assert "reason=init_failed" in stderr
+    assert state["state_kept"] == [True, True, True, True]
+    # Ours is still undone.
+    assert state["threads"] == ["MainThread"]
+    assert not state["cwd_on_sys_path"]
+    assert "OTEL_PYTHON_DISTRO" not in state["environ"]
+
+
+def test_every_variable_the_distro_sets_is_one_the_teardown_undoes():
+    """The teardown undoes OTEL_* variables and OUR_OTHER_VARIABLES; a variable the distro starts setting under another
+    name would stay behind after a failed initialization."""
+    tree = ast.parse((TOOL_DIRECTORY / "adot_hooks.py").read_text())
+    (ours,) = [
+        ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "OUR_OTHER_VARIABLES"
+    ]
+    source_root = TOOL_DIRECTORY.parent.parent / "aws-opentelemetry-distro" / "src" / "amazon"
+    sources = {path: path.read_text() for path in source_root.rglob("*.py") if "tests" not in path.parts}
+    constants = {}
+    for text in sources.values():
+        constants.update(re.findall(r'^([A-Z][A-Z0-9_]+)(?:: *str)? *= *"([^"]+)"', text, re.MULTILINE))
+    written = set()
+    for text in sources.values():
+        for name in re.findall(r'os\.environ\[\s*("[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\s*\]\s*=(?!=)', text) + re.findall(
+            r'os\.environ\.setdefault\(\s*("[^"]+"|[A-Za-z_][A-Za-z0-9_]*)', text
+        ):
+            written.add(name.strip('"') if name.startswith('"') else constants.get(name, name))
+    assert written, "found no variable the distro sets"
+    others = sorted(name for name in written if not name.startswith("OTEL_") and name not in ours)
+    assert others == []
+
+
+# Reported in review: isinstance looks __class__ up on the object, which an object can make raise (a pure-Python
+# protobuf object on Alpine did); the first such object ended the whole loop, so later objects were never shut down
+# and our threads kept running.
+def test_failed_initialization_is_undone_past_an_object_that_breaks_isinstance(real_payload, receiver, tmp_path):
+    site = failing_instrumentor_site(tmp_path)
+    _add_instrumentation(
+        site,
+        "aa_odd_object",
+        "class Odd:\n    @property\n    def __class__(self):\n        raise RuntimeError('no class')\n\n"
+        "ODD = []\n\ndef loaded():\n    ODD.append(Odd())\n",
+    )
+    state, stderr, _ = _run_application(real_payload, receiver, tmp_path, fail=True, site=site)
+    assert "reason=init_failed" in stderr
+    assert state["threads"] == ["MainThread"]
+    assert not state["urllib_patched"]
+    assert _exports(receiver) == []
+
+
+# Reported in review: the teardown shut down every OpenTelemetry object in the process. Objects that existed before
+# initialization are not ours: something that ran before the bootstrap (a .pth file) created them. Called directly,
+# because nothing of the application's can run before the bootstrap in an ordinary start.
+def test_failed_initialization_leaves_objects_that_existed_before_it(real_payload):
+    script = """
+import json, runpy, sys
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
+
+class Exporter(SpanExporter):
+    def __init__(self):
+        self.stopped = False
+    def export(self, spans):
+        pass
+    def shutdown(self):
+        self.stopped = True
+
+def provider():
+    exporter = Exporter()
+    created = TracerProvider()
+    created.add_span_processor(SimpleSpanProcessor(exporter))
+    return exporter
+
+hooks = runpy.run_path(sys.argv[1])
+application = provider()
+hooks["before_initialize"]()
+ours = provider()
+hooks["initialize_failed"]()
+print("STATE " + json.dumps({"application_stopped": application.stopped, "ours_stopped": ours.stopped}))
+"""
+    state, _ = run_python(str(real_payload), script=script, args=[str(real_payload / "_adot_hooks.py")])
+    assert state == {"application_stopped": False, "ours_stopped": True}
 
 
 # A control for the test above: the same process without the failing instrumentor is instrumented and exports, so

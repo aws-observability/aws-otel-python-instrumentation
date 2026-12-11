@@ -187,13 +187,43 @@ def _trim(lines):
     return [lines[index] for index in kept]
 
 
+# The record is best effort: a lock another process holds for longer than this (one stopped in a debugger, a frozen
+# cgroup) makes this process skip the write instead of waiting before the application's first line.
+LOCK_WAIT_SECONDS = 0.1
+
+
 def _lock(descriptor, exclusive):
+    """Takes the lock without blocking, retrying for LOCK_WAIT_SECONDS. Returns whether the write may go ahead."""
     try:
         import fcntl
+    except Exception:
+        return True  # no flock on this platform: O_APPEND alone keeps lines whole
+    operation = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
+    deadline = time.time() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(descriptor, operation)
+            return True
+        except Exception:
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.005)
 
-        fcntl.flock(descriptor, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+
+def _open_record(path, flags):
+    """Opens the record file without blocking and without following a link; None unless it is a regular file. A FIFO
+    at the path would otherwise block the open until a reader appears."""
+    import stat
+
+    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o666)
+    try:
+        if stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return descriptor
     except Exception:
         pass
+    os.close(descriptor)
+    return None
 
 
 def _append_record(line, name=None):
@@ -210,9 +240,12 @@ def _append_record(line, name=None):
         data = (line + "\n").encode("utf-8") if not isinstance(line, bytes) else line + b"\n"
         # Appended in one write with O_APPEND, which the kernel keeps whole when processes start at the same moment.
         # A shared lock lets a trim (below) finish first, so that no line lands in a file being rewritten.
-        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+        descriptor = _open_record(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        if descriptor is None:
+            return
         try:
-            _lock(descriptor, exclusive=False)
+            if not _lock(descriptor, exclusive=False):
+                return
             os.write(descriptor, data)
         finally:
             os.close(descriptor)
@@ -224,9 +257,12 @@ def _append_record(line, name=None):
 
 def _trim_file(path):
     # Rewritten in place under an exclusive lock, so that appenders wait and then append to the same file.
-    descriptor = os.open(path, os.O_RDWR)
+    descriptor = _open_record(path, os.O_RDWR)
+    if descriptor is None:
+        return
     try:
-        _lock(descriptor, exclusive=True)
+        if not _lock(descriptor, exclusive=True):
+            return
         content = b""
         while True:
             chunk = os.read(descriptor, 65536)
@@ -286,14 +322,38 @@ def remove_operator_variables():
         return removed
     for name in sorted(KNOWN_OPERATOR_VALUES):
         value = os.environ.get(name)
-        if value is not None and value.strip().replace(" ", "") in KNOWN_OPERATOR_VALUES[name]:
-            del os.environ[name]
-            removed.append(name)
+        if value is None or value.strip().replace(" ", "") not in KNOWN_OPERATOR_VALUES[name]:
+            continue
+        if name == "OTEL_PROPAGATORS" and _application_has_propagators(value):
+            # The operator's default value, or the customer's own: the application's OpenTelemetry can load all of
+            # them, so it works with the variable and keeps it.
+            continue
+        del os.environ[name]
+        removed.append(name)
     argument = os.environ.get(SAMPLER_ARGUMENT, "")
     if "OTEL_TRACES_SAMPLER" in removed and argument.startswith("endpoint=") and "cloudwatch-agent" in argument:
         del os.environ[SAMPLER_ARGUMENT]
         removed.append(SAMPLER_ARGUMENT)
     return removed
+
+
+def _application_has_propagators(value):
+    """Whether every propagator in ``value`` is an entry point the application can load. Runs after the bundle left
+    sys.path, so only the application's distributions are seen. False where importlib.metadata is missing (before
+    Python 3.8): left behind, a propagator the application lacks breaks its own OpenTelemetry."""
+    try:
+        from importlib.metadata import entry_points
+
+        points = entry_points()
+        if hasattr(points, "select"):
+            group = points.select(group="opentelemetry_propagator")
+        else:
+            group = points.get("opentelemetry_propagator", [])  # pylint: disable=no-member  # Python 3.8, 3.9
+        available = set(point.name for point in group)
+        wanted = [name.strip() for name in value.split(",") if name.strip()]
+        return bool(wanted) and all(name in available for name in wanted)
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -345,7 +405,43 @@ def before_initialize():
         "logging": logging_state,
         "profile": (sys.getprofile(), sys.gettrace(), threading.getprofile(), threading.gettrace()),
         "excepthooks": (sys.excepthook, threading.excepthook),
+        "existing": _existing_instances(),
     }
+
+
+# What the teardown shuts down or uninstruments, by (module, class).
+_INSTRUMENTOR_CLASSES = (("opentelemetry.instrumentation.instrumentor", "BaseInstrumentor"),)
+_EXPORTER_CLASSES = (
+    ("opentelemetry.sdk.trace.export", "SpanExporter"),
+    ("opentelemetry.sdk.metrics.export", "MetricExporter"),
+    ("opentelemetry.sdk._logs.export", "LogRecordExporter"),
+    ("opentelemetry.sdk._logs.export", "LogExporter"),
+)
+_PROVIDER_CLASSES = (
+    ("opentelemetry.sdk.trace", "TracerProvider"),
+    ("opentelemetry.sdk.metrics", "MeterProvider"),
+    ("opentelemetry.sdk._logs", "LoggerProvider"),
+)
+_COMPONENT_CLASSES = (
+    ("opentelemetry.sdk.trace", "SpanProcessor"),
+    ("opentelemetry.sdk.metrics.export", "MetricReader"),
+    ("opentelemetry.sdk._logs", "LogRecordProcessor"),
+)
+
+
+def _existing_instances():
+    """ids of the objects the teardown would act on that exist before initialization: they are not ours (something
+    that ran before the bootstrap, such as a .pth file, created them). Nothing to look for, and no gc scan, unless one
+    of their classes is already imported, which is the rare case."""
+    classes = _classes(*(_INSTRUMENTOR_CLASSES + _EXPORTER_CLASSES + _PROVIDER_CLASSES + _COMPONENT_CLASSES))
+    if not classes:
+        return set()
+    try:
+        import gc
+
+        return set(id(instance) for instance in gc.get_objects() if _is_instance(instance, classes))
+    except Exception:
+        return set()
 
 
 def initialize_failed():
@@ -393,6 +489,15 @@ def _classes(*names):
         if isinstance(cls, type):
             classes.append(cls)
     return tuple(classes)
+
+
+def _is_instance(instance, classes):
+    # isinstance looks __class__ up on the instance, which an object can make raise; one such object in the heap must
+    # not end the loop that looks at the others.
+    try:
+        return isinstance(instance, classes)
+    except Exception:
+        return False
 
 
 def _attempt(function, *args):
@@ -461,19 +566,20 @@ def _new_modules(snapshot):
 
 
 def _uninstrument(objects):
-    base = _classes(("opentelemetry.instrumentation.instrumentor", "BaseInstrumentor"))
+    base = _classes(*_INSTRUMENTOR_CLASSES)
     for instrumentor in objects:
-        if (
-            base
-            and isinstance(instrumentor, base)
-            and getattr(instrumentor, "_is_instrumented_by_opentelemetry", False)
-        ):
+        try:
+            instrumented = bool(base) and _is_instance(instrumentor, base)
+            instrumented = instrumented and getattr(instrumentor, "_is_instrumented_by_opentelemetry", False)
+        except Exception:
+            continue
+        if instrumented:
             _call(instrumentor, "uninstrument")
 
 
 def _shutdown_instances(objects, classes):
     for instance in objects:
-        if classes and isinstance(instance, classes):
+        if classes and _is_instance(instance, classes):
             _call(instance, "shutdown")
 
 
@@ -484,10 +590,13 @@ def _inert_after_fork(objects):
     readers = _classes(("opentelemetry.sdk.metrics.export", "MetricReader"))
     processors = _classes(("opentelemetry.sdk._shared_internal", "BatchProcessor"))
     for instance in objects:
-        if readers and isinstance(instance, readers) and hasattr(instance, "_ticker"):
-            _attempt(setattr, instance, "_ticker", lambda: None)
-        elif processors and isinstance(instance, processors) and hasattr(instance, "worker"):
-            _attempt(setattr, instance, "worker", lambda: None)
+        try:
+            if readers and _is_instance(instance, readers) and hasattr(instance, "_ticker"):
+                _attempt(setattr, instance, "_ticker", lambda: None)
+            elif processors and _is_instance(instance, processors) and hasattr(instance, "worker"):
+                _attempt(setattr, instance, "worker", lambda: None)
+        except Exception:
+            continue
 
 
 def _shutdown_service_events():
@@ -510,7 +619,7 @@ def _shutdown_dynamic_instrumentation(objects):
         ("amazon.opentelemetry.distro.debugger._status_reporter", "BackgroundStatusReporter"),
     )
     for instance in objects:
-        if classes and isinstance(instance, classes):
+        if classes and _is_instance(instance, classes):
             _call(instance, "stop")
 
 
@@ -562,7 +671,17 @@ def _join_new_threads(snapshot, budget_seconds=2.0):
         _attempt(thread.join, remaining)
 
 
-def _restore_logging(snapshot):
+# The teardown undoes what our SDK changed during initialization, and only that: a library of the application's that
+# initialization imported (instrumentations import the libraries they instrument) can change the same process-wide
+# state when it is imported, and its modules stay imported, so its changes must stay too. A change is ours when what
+# it installs is defined in a module the teardown removes or one loaded from the bundle (see _ours).
+
+# Variables the ADOT distro sets during initialization whose names do not start with OTEL_. Every variable it sets must
+# be OTEL_* or listed here (tests/test_adot_hooks.py checks the distro's source).
+OUR_OTHER_VARIABLES = ("IS_WSGI_MASTER_PROCESS_ALREADY_SEEN", "CREWAI_DISABLE_TELEMETRY")
+
+
+def _restore_logging(snapshot, module_names):
     import logging
 
     root = logging.getLogger()
@@ -573,38 +692,89 @@ def _restore_logging(snapshot):
         logging.Logger,
     )
     for handler in list(root.handlers):
-        if handler not in handlers:
+        if handler not in handlers and _ours(handler, module_names):
             root.removeHandler(handler)
             _call(handler, "close")
+    # The configurator's level: a library that sets the root level when it is imported is rare enough not to tell.
     root.setLevel(level)
-    logging.setLogRecordFactory(factory)
-    logging.setLoggerClass(logger_class)
+    if logging.getLogRecordFactory() is not factory and _ours(logging.getLogRecordFactory(), module_names):
+        logging.setLogRecordFactory(factory)
+    if logging.getLoggerClass() is not logger_class and _ours(logging.getLoggerClass(), module_names):
+        logging.setLoggerClass(logger_class)
 
 
-def _restore_interpreter(snapshot):
+def _ours(hook, module_names):
+    """Whether something installed during initialization (an import hook, logging handler, record factory, exception
+    or trace hook) belongs to our SDK: defined by a module the teardown removes or loaded from the bundle. A library
+    of the application's that initialization imported (six, through botocore) installs its own; its modules stay, so
+    what it installed must too."""
+    try:
+        owner = hook.__module__ if isinstance(hook, type) else getattr(hook, "__module__", None)
+        if owner is None:
+            owner = type(hook).__module__
+    except Exception:
+        return False
+    return owner in module_names or _loaded_from_bundle(sys.modules.get(owner))
+
+
+def _restored_hooks(current, before, module_names):
+    """The hooks in ``before``, in their order, plus those added since that are not ours."""
+    added = [hook for hook in current if not any(hook is old for old in before) and not _ours(hook, module_names)]
+    return list(before) + added
+
+
+def _restored_path(current, before):
+    """sys.path without the entries our SDK added: the bundle's, and the working directory the distro puts first.
+    Entries other code added stay where they are; any of before that went missing comes back at the end."""
+    working_directory = os.getcwd()
+
+    def ours(entry):
+        return entry not in before and (_inside(entry, BUNDLE_ROOT) or entry == working_directory)
+
+    path = [entry for entry in current if not ours(entry)]
+    return path + [entry for entry in before if entry not in path]
+
+
+def _restore_hook(current, before, module_names, setter):
+    if current is not before and _ours(current, module_names):
+        setter(before)
+
+
+def _restore_interpreter(snapshot, module_names=()):
     import threading
 
-    sys.path[:] = snapshot["path"]
-    sys.meta_path[:] = snapshot["meta_path"]
-    sys.path_hooks[:] = snapshot["path_hooks"]
+    module_names = set(module_names)
+    sys.path[:] = _restored_path(sys.path, snapshot["path"])
+    sys.meta_path[:] = _restored_hooks(sys.meta_path, snapshot["meta_path"], module_names)
+    sys.path_hooks[:] = _restored_hooks(sys.path_hooks, snapshot["path_hooks"], module_names)
     for entry in list(sys.path_importer_cache):
         if entry not in sys.path or _inside(entry, BUNDLE_ROOT):
             sys.path_importer_cache.pop(entry, None)
     profile, trace, thread_profile, thread_trace = snapshot["profile"]
-    sys.setprofile(profile)
-    sys.settrace(trace)
-    threading.setprofile(thread_profile)
-    threading.settrace(thread_trace)
-    sys.excepthook, threading.excepthook = snapshot["excepthooks"]
+    _restore_hook(sys.getprofile(), profile, module_names, sys.setprofile)
+    _restore_hook(sys.gettrace(), trace, module_names, sys.settrace)
+    _restore_hook(threading.getprofile(), thread_profile, module_names, threading.setprofile)
+    _restore_hook(threading.gettrace(), thread_trace, module_names, threading.settrace)
+    excepthook, thread_excepthook = snapshot["excepthooks"]
+    _restore_hook(sys.excepthook, excepthook, module_names, lambda hook: setattr(sys, "excepthook", hook))
+    _restore_hook(
+        threading.excepthook, thread_excepthook, module_names, lambda hook: setattr(threading, "excepthook", hook)
+    )
+
+
+def _our_variable(name):
+    return name.startswith("OTEL_") or name in OUR_OTHER_VARIABLES
 
 
 def _restore_environ(snapshot):
+    """The variables our SDK set or changed during initialization, back to what they were; other variables a library
+    set while initialization imported it stay."""
     environ = snapshot["environ"]
     for name in list(os.environ):
-        if name not in environ:
+        if name not in environ and _our_variable(name):
             del os.environ[name]
     for name, value in environ.items():
-        if os.environ.get(name) != value:
+        if os.environ.get(name) != value and _our_variable(name):
             os.environ[name] = value
 
 
@@ -616,43 +786,19 @@ def _remove_modules(names):
 def _teardown(snapshot):
     import gc
 
-    objects = gc.get_objects()
+    existing = snapshot.get("existing") or set()
+    objects = [instance for instance in gc.get_objects() if id(instance) not in existing]
     try:
         # 1. Instrumentation patches, so that the application's libraries are its own again.
         _attempt(_uninstrument, objects)
         # 2. Exporters first, so that nothing the shutdowns below flush leaves the process.
-        _attempt(
-            _shutdown_instances,
-            objects,
-            _classes(
-                ("opentelemetry.sdk.trace.export", "SpanExporter"),
-                ("opentelemetry.sdk.metrics.export", "MetricExporter"),
-                ("opentelemetry.sdk._logs.export", "LogRecordExporter"),
-                ("opentelemetry.sdk._logs.export", "LogExporter"),
-            ),
-        )
+        _attempt(_shutdown_instances, objects, _classes(*_EXPORTER_CLASSES))
         _attempt(_shutdown_service_events)
         _attempt(_shutdown_dynamic_instrumentation, objects)
         # 3. Providers, then any processor or reader no provider owns (Application Signals and ServiceEvents keep
         #    private ones the global getters cannot reach).
-        _attempt(
-            _shutdown_instances,
-            objects,
-            _classes(
-                ("opentelemetry.sdk.trace", "TracerProvider"),
-                ("opentelemetry.sdk.metrics", "MeterProvider"),
-                ("opentelemetry.sdk._logs", "LoggerProvider"),
-            ),
-        )
-        _attempt(
-            _shutdown_instances,
-            objects,
-            _classes(
-                ("opentelemetry.sdk.trace", "SpanProcessor"),
-                ("opentelemetry.sdk.metrics.export", "MetricReader"),
-                ("opentelemetry.sdk._logs", "LogRecordProcessor"),
-            ),
-        )
+        _attempt(_shutdown_instances, objects, _classes(*_PROVIDER_CLASSES))
+        _attempt(_shutdown_instances, objects, _classes(*_COMPONENT_CLASSES))
         _attempt(_inert_after_fork, objects)
     finally:
         del objects
@@ -662,8 +808,8 @@ def _teardown(snapshot):
     _attempt(_disable_fork_reinitialization)
     _attempt(_join_new_threads, snapshot)
     # 5. Process-wide state, back to what it was before initialization.
-    _attempt(_restore_logging, snapshot)
-    _attempt(_restore_interpreter, snapshot)
+    _attempt(_restore_logging, snapshot, set(module_names))
+    _attempt(_restore_interpreter, snapshot, module_names)
     _attempt(_restore_environ, snapshot)
     # 6. Our modules, so that the application imports its own copies (or none). Decided first, then removed.
     # Decided again now: the threads joined above can have imported more of ours while they finished.

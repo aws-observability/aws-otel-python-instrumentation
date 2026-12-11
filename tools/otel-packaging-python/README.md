@@ -106,7 +106,7 @@ instrumented.
 | `0003` | `OTEL_{TRACES,METRICS,LOGS}_EXPORTER` are not set | Upstream selects its own vendored exporters, which the ADOT payload does not contain; the ADOT distro sets its own defaults |
 | `0004` | The skip warning names the program (`argv[0]`), not the whole command line | Arguments can carry secrets (`--db-password …`), and the warning goes to stderr, from where it is usually collected into the application's logs |
 | `0005` | Every skip names a reason code and goes through `_adot_hooks.py`; initialization is bracketed by hooks | The skip record and teardown below |
-| `0006` | `<site>/deps`, the original general libraries, goes at the end of `sys.path`; the `opentelemetry` namespace's `__path__` is pinned before initialization | [Layout](#layout). A namespace package's path is recomputed when `sys.path` changes, so an application that moves its own site-packages forward after startup would get the OpenTelemetry modules not imported yet from its own copies |
+| `0006` | `<site>/deps`, the original general libraries, goes at the end of `sys.path`; the `opentelemetry` namespace's `__path__` keeps the directories it has before initialization first, and searches the ones added to `sys.path` later after them | [Layout](#layout). A namespace package's path is recomputed when `sys.path` changes, so an application that moves its own site-packages forward after startup would get the OpenTelemetry modules not imported yet from its own copies. Directories added later are still searched: Python adds the script's directory only after `sitecustomize` ran, and an application can ship `opentelemetry` packages there |
 
 Each patch is a candidate for an upstream option; drop it here once upstream has one.
 
@@ -115,7 +115,9 @@ Each patch is a candidate for an upstream option; drop it here once upstream has
 Every Python process the operator reaches records its decision in `<payload>/.results/<container name>`, one line per
 process, appended in a single `O_APPEND` write so that processes starting together lose no line. Once the file passes
 about 100 lines it is trimmed, under a lock, to the newest line per program and layer (at most 50), so that a frequent
-short-lived process such as an exec probe cannot push the main process's decision out. The OTel Injector writes the
+short-lived process such as an exec probe cannot push the main process's decision out. The record is best effort and
+never blocks startup: the file is opened without blocking and only if it is a regular file (a FIFO would block the
+open), and a lock another process keeps for more than 0.1 seconds makes this process skip its line. The OTel Injector writes the
 same lines with `layer=injector` and follows the same rules; a reader takes the last line for a pid as the final
 decision. `.results` is created writable by every user (mode 1777), because every injected container shares the
 emptyDir and can run as a different user. Writing is best effort: a record that cannot be written changes nothing.
@@ -145,7 +147,8 @@ not pick them up (an unknown distro, configurator, sampler or propagator breaks 
 `AWS_OPERATOR_DEFAULT_ENV` (and the `OTEL_RESOURCE_ATTRIBUTES` keys it added in `AWS_OPERATOR_RESOURCE_ATTRIBUTE_KEYS`),
 exactly those go. Without the list, only values nothing but the ADOT distro can use: `OTEL_PYTHON_DISTRO=aws_distro`,
 `OTEL_PYTHON_CONFIGURATOR=aws_configurator`, `OTEL_TRACES_SAMPLER=xray` with its CloudWatch agent argument, and
-`OTEL_PROPAGATORS` set to the operator's default list. Everything else may be the customer's and stays.
+`OTEL_PROPAGATORS` set to the operator's default list, unless the application can load every propagator in it (then
+the value may be the customer's, and works). Everything else may be the customer's and stays.
 
 ## Teardown
 
@@ -156,12 +159,20 @@ right before initialization, each step on its own:
 1. `uninstrument()` on every instrumented instrumentor.
 2. Shuts down every exporter first, so that nothing the following shutdowns flush leaves the process; then
    ServiceEvents, Dynamic Instrumentation, and every provider, processor and reader (found with `gc`, because
-   Application Signals and ServiceEvents keep private ones).
+   Application Signals and ServiceEvents keep private ones). Objects that existed before initialization are left
+   alone: something that ran before the bootstrap (a `.pth` file) created them, not our SDK.
 3. Cancels the timers started during initialization (the X-Ray sampler's pollers) and keeps the forked workers of a
    pre-fork server from restarting what was shut down: `os.register_at_fork` handlers cannot be removed.
 4. Waits up to 2 seconds for the threads initialization started to exit.
-5. Restores the root logger, `sys.path` (the distro adds the working directory), `sys.meta_path` (ServiceEvents adds an
-   import hook), profiling and trace hooks, exception hooks, and the environment.
+5. Undoes what our SDK changed in process-wide state, and only that: a library of the application's that
+   initialization imported (instrumentations import the libraries they instrument) can change the same state when it
+   is imported, and stays imported, so its changes stay too. Restored are the root logger's level, and the root
+   handlers, record factory, logger class, profiling, trace and exception hooks, and `sys.meta_path` /
+   `sys.path_hooks` import hooks (ServiceEvents adds one) that are defined in a module the teardown removes or one
+   loaded from the payload; six's import hook for `six.moves`, registered when botocore imports six, stays. From
+   `sys.path` it removes the payload's entries and the working directory the distro adds; from the environment, the
+   `OTEL_*` variables and `OUR_OTHER_VARIABLES` it set or changed (a test checks that every variable the distro sets
+   is one of these).
 6. Removes the `opentelemetry.*` and ADOT modules first imported during initialization, including the application's
    own copies, and every other module loaded from the payload, so that the application imports its own versions.
 
