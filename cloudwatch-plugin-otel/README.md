@@ -64,15 +64,22 @@ Supported:
   for your model client (Bedrock: `opentelemetry-instrumentation-genai-bedrock`), which you install. The plugin
   warns if either is missing. With Bedrock Converse streaming, model-call spans lose the request context (a
   LlamaIndex issue), so use `streaming=False` for evaluable sessions.
+- OpenAI Agents SDK, with the upstream `opentelemetry-instrumentation-genai-openai-agents` and, for models called
+  through the OpenAI client, `opentelemetry-instrumentation-genai-openai`, which you install. The plugin warns if
+  the latter is missing. For `LitellmModel` calls, and `AnyLLMModel` calls that use the chat-completions API (not
+  the Responses API, which `AnyLLMModel` uses when the provider supports it), the plugin records the model calls
+  itself, as `chat` spans under the instrumentation scope `cloudwatch.plugin.otel.genai.openai_agents`. AgentCore
+  Evaluations does not read spans under that scope, so it cannot evaluate these model calls. If
+  `opentelemetry-instrumentation-litellm` is instrumenting, the plugin leaves `LitellmModel` calls to it.
 - Strands Agents, with no extra install: Strands emits its own spans, and the plugin adds the session and agent
   identity. Any process with `strands-agents` installed is treated as a Strands agent; set
   `CW_PLUGIN_GENAI_ENABLED=false` if it isn't one.
 
 ### Content capture
 
-For util-genai-based instrumentations (LangChain, LlamaIndex and its provider instrumentations),
-`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` controls whether prompts, responses and tool arguments/results
-are recorded:
+For util-genai-based instrumentations (LangChain, LlamaIndex, OpenAI Agents, their provider instrumentations, and
+the plugin's own OpenAI Agents model-call spans), `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` controls
+whether prompts, responses and tool arguments/results are recorded:
 
 | Value | Content is recorded |
 |---|---|
@@ -81,7 +88,9 @@ are recorded:
 | `EVENT_ONLY` | in log events |
 | `SPAN_AND_EVENT` | on span attributes and in log events |
 
-For AgentCore Evaluations, set `true` or `SPAN_ONLY`.
+For AgentCore Evaluations, set `true` or `SPAN_ONLY`. With the OpenAI Agents SDK, content is recorded only while the
+SDK's `trace_include_sensitive_data` is on (the default; `OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA=false` turns it
+off).
 
 Strands records prompts, responses and tool input/output by default, regardless of this variable. Its own setting
 controls that: for example, `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_unredacted_attributes=` redacts all of them.
