@@ -1,0 +1,16 @@
+--- a/sitecustomize.py
++++ b/sitecustomize.py
+@@ -178,8 +178,11 @@
+ 
+ 
+ def _log_cannot_auto_instrument_warning(reason):
+-    if hasattr(sys, "argv"):
+-        _log_warn("cannot auto-instrument Python process: {} [{}]".format(reason, " ".join(sys.argv)))
++    # ADOT patch 0004: name the program only. The full command line can carry secrets (--db-password ...), and this
++    # line goes to stderr, from where it is usually collected into the application's logs.
++    argv = getattr(sys, "argv", None)
++    if argv:
++        _log_warn("cannot auto-instrument Python process: {} [{}]".format(reason, argv[0]))
+     else:
+         _log_warn("cannot auto-instrument Python process: {}".format(reason))
+ 
