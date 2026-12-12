@@ -1060,13 +1060,29 @@ class TestSpanMetricsConnectorActivation(TestBase):
     def test_if_noop_counter_and_metrics_exporter_unset_then_spans_are_not_signed_and_metrics_not_recorded(self):
         self.assert_signing_and_recording(exporter=None, recording=False, signs_span=False, records_metrics=False)
 
-    def build_connector(self, *, exporter, recording):
+    def test_if_host_asks_to_mark_spans_then_exporter_setting_is_ignored(self):
+        for exporter in ("none", "console", "otlp/sigv4", None):
+            with self.subTest(exporter=exporter):
+                connector, reader = self.build_connector(exporter=exporter, recording=True, mark_spans=True)
+                self.assertIn(_SpanMetrics.SCHEMA, self.record_span(connector).attributes)
+                self.assertTrue(self.metrics_recorded(reader))
+
+    def test_if_host_asks_not_to_mark_spans_then_spans_are_not_signed_but_metrics_recorded(self):
+        connector, reader = self.build_connector(exporter="otlp", recording=True, mark_spans=False)
+        self.assertNotIn(_SpanMetrics.SCHEMA, self.record_span(connector).attributes or {})
+        self.assertTrue(self.metrics_recorded(reader))
+
+    def test_if_host_asks_to_mark_spans_with_noop_meter_then_spans_are_not_signed(self):
+        connector, _ = self.build_connector(exporter="otlp", recording=False, mark_spans=True)
+        self.assertNotIn(_SpanMetrics.SCHEMA, self.record_span(connector).attributes or {})
+
+    def build_connector(self, *, exporter, recording, mark_spans=None):
         environ = {key: value for key, value in os.environ.items() if key != OTEL_METRICS_EXPORTER}
         if exporter is not None:
             environ[OTEL_METRICS_EXPORTER] = exporter
         meter_provider, reader = self.create_meter_provider() if recording else (NoOpMeterProvider(), None)
         with patch.dict(os.environ, environ, clear=True):
-            return SpanMetricsConnector(meter_provider=meter_provider), reader
+            return SpanMetricsConnector(meter_provider=meter_provider, mark_spans=mark_spans), reader
 
     def record_span(self, connector):
         tracer_provider, span_exporter = self.create_tracer_provider()

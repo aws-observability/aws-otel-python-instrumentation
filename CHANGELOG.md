@@ -11,6 +11,15 @@ For any change that affects end users of this package, please add an entry under
 If your change does not need a CHANGELOG entry, add the "skip changelog" label to your PR.
 
 ## Unreleased
+- feat: `CLOUDWATCH_APM_MODE` selects the CloudWatch APM metrics with Application Signals enabled: `v1` (default,
+  unchanged), `dual` (Application Signals metrics plus the OpenTelemetry span metrics `traces.span.metrics.*` of the
+  CloudWatch plugin for OpenTelemetry, whose span metrics processor the distro now bundles, through the OTLP metrics
+  exporter to `:4318`) or `v2` (only the span metrics, and traces to `:4318`; no Application Signals metrics). Mode
+  defaults apply only to settings left unset; with an explicit `OTEL_METRICS_EXPORTER=none`, `dual` and `v2` log a
+  warning and emit no span metrics. Ignored without Application Signals and on AWS Lambda. With the standalone
+  `cloudwatch-plugin-otel` also installed, span metrics are produced once. See
+  [docs/application-signals-span-metrics.md](docs/application-signals-span-metrics.md)
+  ([#PR_NUMBER](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/PR_NUMBER))
 - fix(crewai): record `gen_ai.tool.definitions` on chat spans from the tools CrewAI sends, not the serialized copy in
   `LLMCallStartedEvent.tools`.
   ([#996](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/996))
