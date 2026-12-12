@@ -8,10 +8,10 @@ from plugins.opentelemetry.cloudwatch.span_metrics.instrumentor import SpanMetri
 
 from opentelemetry.instrumentation.auto_instrumentation import _load
 from opentelemetry.instrumentation.distro import DefaultDistro
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, Decision
+from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, Decision, StaticSampler
 from opentelemetry.test.globals_test import reset_trace_globals
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.trace import ProxyTracerProvider, set_tracer_provider
@@ -237,6 +237,42 @@ class TestSpanMetricsInstrumentor(TestBase):
 
         self.assertFalse(self._record_span("dropped", tracer_provider=tracer_provider).is_recording())
         self.assertEqual(self._metric_point(_SpanMetrics.CALLS_NAME, "dropped").value, 1)
+
+    def test_adot_always_record_sampler_is_not_wrapped_again(self):
+        adot_sampler_class = type("AlwaysRecordSampler", (StaticSampler,), {})
+        adot_sampler_class.__module__ = "amazon.opentelemetry.distro.always_record_sampler"
+        adot_sampler = adot_sampler_class(Decision.RECORD_AND_SAMPLE)
+        tracer_provider = TracerProvider(sampler=adot_sampler)
+
+        self.instrumentor.instrument(tracer_provider=tracer_provider, meter_provider=self.meter_provider)
+
+        self.assertIs(tracer_provider.sampler, adot_sampler)
+        self._record_span("adot_sampled", tracer_provider=tracer_provider)
+        self.assertEqual(self._metric_point(_SpanMetrics.CALLS_NAME, "adot_sampled").value, 1)
+
+    def test_host_registered_connector_makes_instrument_a_noop(self):
+        host_connector_class = type("SpanMetricsConnector", (SpanProcessor,), {})
+        host_connector_class.__module__ = "amazon.opentelemetry.distro._vendor.cloudwatch_plugin.span_metrics.connector"
+        tracer_provider = TracerProvider(sampler=ALWAYS_OFF)
+        tracer_provider.add_span_processor(host_connector_class())
+
+        with self.assertLogs("plugins.opentelemetry.cloudwatch.span_metrics.instrumentor", level="INFO") as logs:
+            self.instrumentor.instrument(tracer_provider=tracer_provider, meter_provider=self.meter_provider)
+
+        self.assertIn("wired by the host distribution", logs.output[0])
+        self.assertIs(tracer_provider.sampler, ALWAYS_OFF)
+        processors = tracer_provider._active_span_processor._span_processors  # pylint: disable=protected-access
+        self.assertEqual([type(processor) for processor in processors], [host_connector_class])
+
+    def test_own_connector_does_not_count_as_host_registered(self):
+        tracer_provider = TracerProvider(sampler=ALWAYS_OFF)
+        self.instrumentor.instrument(tracer_provider=tracer_provider, meter_provider=self.meter_provider)
+        self.instrumentor.uninstrument()
+        self.instrumentor.instrument(tracer_provider=tracer_provider, meter_provider=self.meter_provider)
+
+        span = self._record_span("reinstrumented", tracer_provider=tracer_provider)
+        self.assertFalse(span.get_span_context().trace_flags.sampled)
+        self.assertEqual(self._metric_point(_SpanMetrics.CALLS_NAME, "reinstrumented").value, 1)
 
     def _record_span(self, name, tracer_provider=None, sleep_seconds=0.0):
         tracer = (tracer_provider or self.tracer_provider).get_tracer(__name__)

@@ -47,6 +47,16 @@ Or attach the pieces directly if you manage your own pipeline:
     ``opentelemetry-instrument`` sets up the ``MeterProvider`` before it loads
     instrumentors, so this is handled for you there.
 
+Host distributions
+------------------
+
+A distribution that bundles the span metrics processor and registers it itself
+(for example the AWS Distro for OpenTelemetry with ``CLOUDWATCH_APM_MODE=dual`` or
+``v2``) already records every span. When the tracer provider already has a
+``SpanMetricsConnector`` that this instrumentor did not add, ``instrument()`` does
+nothing, so span metrics are produced once. A root sampler that already records
+every span (this package's ``AlwaysRecordSampler`` or ADOT's) is not wrapped again.
+
 Uninstrument
 ------------
 
@@ -66,6 +76,23 @@ from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
 from opentelemetry.sdk.trace.sampling import Sampler
 
 _logger = logging.getLogger(__name__)
+
+# Samplers from other packages with the same DROP -> RECORD_ONLY contract as AlwaysRecordSampler. Wrapping one again
+# only adds a call per span. Matched by qualified class name, because this package must not depend on them.
+_RECORD_FORCING_SAMPLERS = frozenset(
+    {
+        # AWS Distro for OpenTelemetry (ADOT) Python, with Application Signals enabled.
+        "amazon.opentelemetry.distro.always_record_sampler.AlwaysRecordSampler",
+    }
+)
+_CONNECTOR_CLASS_NAME = SpanMetricsConnector.__name__
+
+
+def _is_record_forcing(sampler) -> bool:
+    if isinstance(sampler, AlwaysRecordSampler):
+        return True
+    sampler_class = type(sampler)
+    return f"{sampler_class.__module__}.{sampler_class.__qualname__}" in _RECORD_FORCING_SAMPLERS
 
 
 class SpanMetricsInstrumentor(BaseInstrumentor):
@@ -102,6 +129,13 @@ class SpanMetricsInstrumentor(BaseInstrumentor):
             self._installed_sampler = None
             self._processor = None
 
+        if self._has_foreign_connector(tracer_provider):
+            _logger.info(
+                "Span metrics: wired by the host distribution, which bundles this plugin; "
+                "SpanMetricsInstrumentor does nothing so span metrics are produced once."
+            )
+            return
+
         self._set_always_record_sampler(tracer_provider)
         self._set_span_metrics_connector(tracer_provider, kwargs.get("meter_provider"))
 
@@ -124,12 +158,24 @@ class SpanMetricsInstrumentor(BaseInstrumentor):
             tracer_provider.sampler = self._installed_sampler
             return
 
-        if isinstance(root_sampler, AlwaysRecordSampler):
+        if _is_record_forcing(root_sampler):
             return
 
         self._original_sampler = root_sampler
         self._installed_sampler = AlwaysRecordSampler(root_sampler)
         tracer_provider.sampler = self._installed_sampler
+
+    def _has_foreign_connector(self, tracer_provider) -> bool:
+        """Whether the provider already has a span metrics connector that this instrumentor did not add.
+
+        Matched by class name so a host's bundled copy of the connector counts too. The SDK has no public API to
+        list span processors, so this reads the multi span processor's ``_span_processors`` defensively."""
+        active = getattr(tracer_provider, "_active_span_processor", None)
+        processors = getattr(active, "_span_processors", None) or ()
+        return any(
+            type(processor).__name__ == _CONNECTOR_CLASS_NAME and processor is not self._processor
+            for processor in processors
+        )
 
     def _set_span_metrics_connector(self, tracer_provider, meter_provider) -> None:
         if self._processor is not None:

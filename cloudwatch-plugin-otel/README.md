@@ -51,6 +51,25 @@ The connector binds its meter when it is created. Configure the global
 `MeterProvider`, or pass `meter_provider`, before instrumenting so the derived
 metrics are recorded.
 
+### With the AWS Distro for OpenTelemetry
+
+The AWS Distro for OpenTelemetry (ADOT) Python bundles this span metrics
+processor. With Application Signals enabled, set `CLOUDWATCH_APM_MODE=dual` or
+`v2` instead of installing this package; see
+[Application Signals with OpenTelemetry span metrics](https://github.com/aws-observability/aws-otel-python-instrumentation/blob/main/docs/application-signals-span-metrics.md).
+
+When this package (a release after 0.1.1) is installed next to ADOT anyway:
+
+- ADOT's record-everything sampler is not wrapped again.
+- With `dual` or `v2`, ADOT registers the processor itself and skips this
+  package's `span_metrics` instrumentor. A programmatic `instrument()` call finds
+  ADOT's processor and does nothing, so span metrics are produced once. With
+  0.1.1 or earlier, do not call `instrument()` in `dual` or `v2`.
+- Without a mode (`v1`), this package works as described above. Set
+  `OTEL_METRICS_EXPORTER=otlp`: the Application Signals setup sets it to `none`,
+  and spans are only marked with `aws.otel.span.metrics.schema` when `otlp` is
+  configured.
+
 ## GenAI observability
 
 The plugin bridges OpenTelemetry GenAI instrumentations to the CloudWatch GenAI observability console and
