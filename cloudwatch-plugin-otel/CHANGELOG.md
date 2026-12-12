@@ -15,7 +15,7 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
   `SpanMetricsConnector` it did not add, such as the copy the AWS Distro for OpenTelemetry bundles and registers with
   `CLOUDWATCH_APM_MODE=dual` or `v2`, so span metrics are produced once. `SpanMetricsConnector` takes `mark_spans`,
   for hosts that decide themselves whether spans get the `aws.otel.span.metrics.schema` marker
-  ([#PR_NUMBER](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/PR_NUMBER))
+  ([#1008](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1008))
 - Add GenAI observability: activate the upstream LangChain instrumentation when only `langchain-core` is installed,
   and honor `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` for util-genai instrumentations (content capture
   is never enabled by default). Privacy: if you already set it to `true`, util-genai instrumentations now capture

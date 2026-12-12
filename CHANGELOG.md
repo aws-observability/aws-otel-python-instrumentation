@@ -19,7 +19,7 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
   warning and emit no span metrics. Ignored without Application Signals and on AWS Lambda. With the standalone
   `cloudwatch-plugin-otel` also installed, span metrics are produced once. See
   [docs/application-signals-span-metrics.md](docs/application-signals-span-metrics.md)
-  ([#PR_NUMBER](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/PR_NUMBER))
+  ([#1008](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1008))
 - fix(crewai): record `gen_ai.tool.definitions` on chat spans from the tools CrewAI sends, not the serialized copy in
   `LLMCallStartedEvent.tools`.
   ([#996](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/996))
