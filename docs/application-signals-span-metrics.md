@@ -31,9 +31,12 @@ explicit value always wins over a mode default. With `none`, `dual` and `v2` log
 (see the rules below); with `v2` the service then emits no request metrics at all. For `dual` and `v2`, unset it or
 set it to `otlp`.
 
-**For `v2`, also change `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.** The Application Signals setup sets it to the agent's
-`:4316/v1/traces`, which wins over the `v2` default. Unset it or set it to the agent's `:4318/v1/traces`; this needs
-Transaction Search (see [CloudWatch agent requirements](#cloudwatch-agent-requirements-for-dual-and-v2)).
+**For `v2`, also set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.** The Application Signals setup sets it to the agent's
+`:4316/v1/traces`, which wins over the `v2` default. Set it explicitly to the agent's `:4318/v1/traces`, on Amazon EKS
+for example `http://cloudwatch-agent.amazon-cloudwatch:4318/v1/traces` in the container's environment, which takes
+precedence over the value the operator injects. Leaving it unset only works when nothing sets it and the agent runs on
+`localhost`. This needs Transaction Search (see
+[CloudWatch agent requirements](#cloudwatch-agent-requirements-for-dual-and-v2)).
 
 ```shell
 OTEL_PYTHON_DISTRO=aws_distro
@@ -57,8 +60,9 @@ OTEL_TRACES_SAMPLER=xray
 OTEL_TRACES_SAMPLER_ARG=endpoint=http://cloudwatch-agent.amazon-cloudwatch:2000
 ```
 
-For `v2`, use `:4318/v1/traces` for `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (requires Transaction Search); the
-Application Signals metrics endpoint is not used.
+For `v2`, use `CLOUDWATCH_APM_MODE=v2` and
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://cloudwatch-agent.amazon-cloudwatch:4318/v1/traces` instead (requires
+Transaction Search); the Application Signals metrics endpoint is not used.
 
 ### CloudWatch agent requirements for `dual` and `v2`
 
