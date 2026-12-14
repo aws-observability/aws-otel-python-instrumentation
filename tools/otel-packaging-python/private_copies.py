@@ -27,9 +27,8 @@ behavior silently. Checks at the end fail the build on any import, or string mod
 library outside the allowed places.
 
 Compiled modules name their package in C. Those with a pure-Python version next to them are dropped from the copies
-(DROPPED_COMPILED); protobuf's upb backend has none that is fast enough, so it is rebuilt from protobuf's source
-distribution under the private name (needs a C compiler, and PyPI unless ADOT_PROTOBUF_SDIST names the sdist). Any other
-compiled module fails the build.
+(DROPPED_COMPILED); a library whose compiled module has none is shared with the application instead
+(SHARED_WITH_APPLICATION). Any other compiled module fails the build.
 """
 
 import ast
@@ -38,18 +37,17 @@ import fnmatch
 import os
 import re
 import shutil
-import subprocess
 import sys
-import tarfile
-import tempfile
-import zipfile
 
 NAMESPACE = "_adot_private"
 
 # Distributions our SDK shares with the application instead of having its own copy; the application's version wins.
 # psutil: only the system metrics instrumentation uses it, which checks the version it supports and turns itself off
 # otherwise, and the library's compiled module has no pure-Python version.
-SHARED_WITH_APPLICATION = {"psutil"}
+# protobuf, and googleapis-common-protos in the same google namespace: our SDK works on every protobuf the application
+# can run from 4.21 on (5 on Python 3.14), with its compiled backend; build.sh lists that minimum for the bootstrap's
+# dependency-conflict check, which skips older ones with reason dependency_conflict.
+SHARED_WITH_APPLICATION = {"psutil", "protobuf", "googleapis-common-protos"}
 
 # Compiled modules dropped from the private copies; the pure-Python module next to each is used instead, as it already
 # is on every Python the payload's binaries were not built for. Paths relative to the private copy, as fnmatch patterns.
@@ -60,8 +58,6 @@ DROPPED_COMPILED = [
     "*__mypyc.*",  # charset_normalizer's mypyc runtime, where a build has one
     "yaml/_yaml.*",
 ]
-# Rebuilt under the private name instead of dropped.
-UPB_MODULE = "google/_upb/_message"
 
 # (path relative to the payload, text, replacement, expected count). Applied after the import rewrite, so the texts are
 # what the rewrite produced. A path whose directory is absent from the payload is skipped (the library is not in this
@@ -125,26 +121,6 @@ HAND_FIXES = [
     (f"{NAMESPACE}/certifi/core.py", 'read_text("certifi",', f'read_text("{NAMESPACE}.certifi",', 1),
     (f"{NAMESPACE}/dateutil/_tzdata_impl.py", '"tzdata.zoneinfo"', f'"{NAMESPACE}.tzdata.zoneinfo"', 1),
     (f"{NAMESPACE}/dateutil/_tzdata_impl.py", '_open_text("tzdata",', f'_open_text("{NAMESPACE}.tzdata",', 1),
-    # protobuf picks its backend by module name; unfixed, the private copy probes the application's.
-    (
-        f"{NAMESPACE}/google/protobuf/internal/api_implementation.py",
-        "_CanImport('google._upb._message')",
-        f"_CanImport('{NAMESPACE}.google._upb._message')",
-        1,
-    ),
-    (
-        f"{NAMESPACE}/google/protobuf/internal/api_implementation.py",
-        "_CanImport('google.protobuf.pyext._message')",
-        f"_CanImport('{NAMESPACE}.google.protobuf.pyext._message')",
-        1,
-    ),
-    # The application's PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION is for the application's protobuf.
-    (
-        f"{NAMESPACE}/google/protobuf/internal/api_implementation.py",
-        "os.getenv('PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION',",
-        "os.getenv('_ADOT_PRIVATE_PROTOBUF_PYTHON_IMPLEMENTATION',",
-        1,
-    ),
 ]
 
 # String module references the final check found and that are right as they are: (path, module).
@@ -158,52 +134,6 @@ _STRING_LOADER = re.compile(
     r"""\b(?:import_module|__import__|find_spec|_CanImport|is_installed|files|read_text|open_text|get_path|"""
     r"""sys\.modules\.get|sys\.modules\[)\(?\s*f?["']([A-Za-z_][A-Za-z0-9_.]*)"""
 )
-
-# The 4 module-path #defines in protobuf's python/protobuf.h, rebuilt under the private name.
-# PYUPB_DESCRIPTOR_PROTO_PACKAGE ("google.protobuf" as a proto package, as in google.protobuf.FileDescriptorProto) is
-# not a Python module and stays.
-_UPB_DEFINES = [
-    ("PYUPB_PROTOBUF_PUBLIC_PACKAGE", "google.protobuf"),
-    ("PYUPB_PROTOBUF_INTERNAL_PACKAGE", "google.protobuf.internal"),
-    ("PYUPB_MODULE_NAME", "google._upb._message"),
-    ("PYUPB_DESCRIPTOR_MODULE", "google.protobuf.descriptor_pb2"),
-]
-# How protobuf's setup.py declares the extension, and what it gets: the private name and the stable ABI (3.10+), so
-# that one module serves every supported Python like the official wheels.
-_UPB_SETUP = [
-    ("            'google._upb._message',\n", f"            '{NAMESPACE}.google._upb._message',\n"),
-    (
-        "            extra_link_args=extra_link_args,\n",
-        "            extra_link_args=extra_link_args,\n"
-        "            py_limited_api=True,\n"
-        "            define_macros=[('Py_LIMITED_API', '0x030A0000')],\n",
-    ),
-]
-
-
-# Code protobuf guards by the Python version of the headers it is compiled against, using API outside the stable ABI
-# of the oldest supported Python: compiled with newer headers, the stable-ABI build would not compile. Guarded by
-# Py_LIMITED_API too, the build takes the branches the official stable-ABI wheels, compiled against old headers, take.
-_UPB_STABLE_ABI_GUARDS = {
-    "descriptor_pool.c": [
-        (
-            "#if PY_VERSION_HEX >= 0x030C0000\n  PyObject_ClearWeakRefs",
-            "#if PY_VERSION_HEX >= 0x030C0000 && !defined(Py_LIMITED_API)\n  PyObject_ClearWeakRefs",
-        ),
-        (
-            "#if PY_VERSION_HEX >= 0x030C0000\n"
-            "    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_MANAGED_WEAKREF,",
-            "#if PY_VERSION_HEX >= 0x030C0000 && !defined(Py_LIMITED_API)\n"
-            "    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_MANAGED_WEAKREF,",
-        ),
-    ],
-    "protobuf.c": [
-        (
-            "#if PY_VERSION_HEX >= 0x030D0000  // >= 3.13\n",
-            "#if PY_VERSION_HEX >= 0x030D0000 && !defined(Py_LIMITED_API)  // >= 3.13\n",
-        ),
-    ],
-}
 
 
 def fail(message):
@@ -421,71 +351,19 @@ def apply_hand_fixes(payload):
 
 
 def handle_compiled(private_root):
-    """Drops DROPPED_COMPILED; returns whether protobuf's upb module was there (and removed, to be rebuilt)."""
-    upb = False
+    """Drops DROPPED_COMPILED; fails on any other compiled module."""
     for directory, _, files in os.walk(private_root):
         for name in files:
             if not (".so" in name or name.endswith(".pyd")):
                 continue
             relative = os.path.relpath(os.path.join(directory, name), private_root).replace(os.sep, "/")
-            if relative.startswith(UPB_MODULE + "."):
-                upb = True
-            elif not any(fnmatch.fnmatch(relative, pattern) for pattern in DROPPED_COMPILED):
+            if not any(fnmatch.fnmatch(relative, pattern) for pattern in DROPPED_COMPILED):
                 fail(
                     f"{NAMESPACE}/{relative} is a compiled module, which names its package in C and cannot be copied "
                     "under another name; drop it (DROPPED_COMPILED) if a pure-Python version is next to it, or share "
                     "the library with the application (SHARED_WITH_APPLICATION)"
                 )
             os.remove(os.path.join(directory, name))
-    return upb
-
-
-def _patch_exactly(path, replacements, what):
-    text = read(path)
-    for old, new in replacements:
-        if text.count(old) != 1:
-            fail(f"{what}: {os.path.basename(path)} no longer contains {old!r}")
-        text = text.replace(old, new)
-    write(path, text)
-
-
-def build_upb(private_root, version, work):
-    """Builds protobuf's upb backend from the sdist of the payload's protobuf version as NAMESPACE.google._upb._message
-    and installs it into the private copy."""
-    sdist = os.environ.get("ADOT_PROTOBUF_SDIST")
-    if not sdist:
-        download = os.path.join(work, "download")
-        subprocess.run([sys.executable, "-m", "pip", "download", "--quiet", "--no-deps", "--no-binary", ":all:",
-                        "--dest", download, f"protobuf=={version}"], check=True)  # fmt: skip
-        sdist = os.path.join(download, os.listdir(download)[0])
-    with tarfile.open(sdist) as archive:
-        if hasattr(tarfile, "data_filter"):
-            archive.extractall(work, filter="data")
-        else:  # Python 3.10 and 3.11 before their tarfile filter backports
-            archive.extractall(work)  # nosec B202: protobuf's own sdist, from PyPI or ADOT_PROTOBUF_SDIST
-    source = os.path.join(work, f"protobuf-{version}")
-    if not os.path.isdir(source):
-        fail(f"{sdist}: expected protobuf-{version}/ in the source distribution")
-    _patch_exactly(
-        os.path.join(source, "python", "protobuf.h"),
-        [(f'#define {macro} "{module}"', f'#define {macro} "{NAMESPACE}.{module}"') for macro, module in _UPB_DEFINES],
-        f"protobuf {version}",
-    )
-    for name, replacements in _UPB_STABLE_ABI_GUARDS.items():
-        _patch_exactly(os.path.join(source, "python", name), replacements, f"protobuf {version}")
-    _patch_exactly(os.path.join(source, "setup.py"), _UPB_SETUP, f"protobuf {version}")
-
-    wheels = os.path.join(work, "wheels")
-    subprocess.run([sys.executable, "-m", "pip", "wheel", "--quiet", "--no-deps", "--wheel-dir", wheels, source],
-                   check=True)  # fmt: skip
-    (wheel,) = os.listdir(wheels)
-    with zipfile.ZipFile(os.path.join(wheels, wheel)) as archive:
-        members = [m for m in archive.namelist() if m.startswith(f"{NAMESPACE}/{UPB_MODULE}.")]
-        if len(members) != 1:
-            fail(f"{wheel}: expected one {UPB_MODULE} module, found {members}")
-        target = os.path.join(private_root, *UPB_MODULE.split("/")[:-1], os.path.basename(members[0]))
-        with archive.open(members[0]) as source_file, open(target, "wb") as target_file:
-            shutil.copyfileobj(source_file, target_file)
 
 
 def classify(payload, distributions):
@@ -558,7 +436,7 @@ def rewrite_payload(payload, libraries):
     return changed
 
 
-def check_payload(payload, libraries, upb):
+def check_payload(payload, libraries):
     problems = []
     for path in python_files(payload):
         relative = os.path.relpath(path, payload).replace(os.sep, "/")
@@ -570,14 +448,6 @@ def check_payload(payload, libraries, upb):
             "still naming a general library our SDK has a private copy of (rewrite it, add a HAND_FIXES entry, or "
             "REVIEWED_STRING_REFERENCES if the application's copy is meant):\n  " + "\n  ".join(problems)
         )
-    if upb:
-        script = f"from {NAMESPACE}.google.protobuf.internal import api_implementation as a; print(a.Type())"
-        check = subprocess.run(
-            [sys.executable, "-c", script], env={**os.environ, "PYTHONPATH": payload},
-            capture_output=True, text=True, check=False,
-        )  # fmt: skip
-        if check.stdout.strip() != "upb":
-            fail(f"the rebuilt protobuf backend does not load: {check.stdout}{check.stderr}")
 
 
 def main(payload):
@@ -592,12 +462,8 @@ def main(payload):
         return
     changed = rewrite_payload(payload, libraries)
     apply_hand_fixes(payload)
-    upb = handle_compiled(private_root)
-    if upb:
-        (version,) = [version for name, version, _, _ in general if name == "protobuf"]
-        with tempfile.TemporaryDirectory() as work:
-            build_upb(private_root, version, work)
-    check_payload(payload, libraries, upb)
+    handle_compiled(private_root)
+    check_payload(payload, libraries)
     # Compiled caches for what the rewrite changed, so that startup does not compile them on every run (pip compiled
     # the originals the same way).
     for path in changed:

@@ -33,7 +33,7 @@ application's certifi bundle, and turned the SDK off on an old typing_extensions
 - The **OpenTelemetry group** (`opentelemetry-*` and `aws-opentelemetry-distro`) stays at the payload root, which the
   operator puts on `PYTHONPATH` ahead of the application's site-packages. The SDK needs the API version it was built
   with, and the API promises backward compatibility, so the application's own OpenTelemetry code runs on ours.
-- **General libraries** (urllib3, requests, certifi, protobuf, wrapt, typing_extensions, ...) get a private copy in
+- **General libraries** (urllib3, requests, certifi, wrapt, typing_extensions, ...) get a private copy in
   `<payload>/_adot_private/` (`private_copies.py`). Every Python file at the payload root, the bootstrap, and the copies
   themselves import `_adot_private.<name>` instead of `<name>`, so our SDK always runs on the versions it was built and
   tested with. Where an instrumentation imports the library it instruments (the requests instrumentation's
@@ -43,24 +43,30 @@ application's certifi bundle, and turned the SDK off on an old typing_extensions
   `sys.path`, behind the application's site-packages (patch 0006). An application that ships a library keeps its own
   version; one that imports a library it never installed gets ours, as it always has. Their `.dist-info` carry the
   private copies' versions too.
-- **psutil** is only in `deps/`: our SDK uses the application's copy when it has one. Only the system metrics
-  instrumentation uses it, which checks the version it supports and otherwise turns itself off, and its compiled module
-  has no pure-Python version to copy.
+- **psutil, protobuf and googleapis-common-protos** are only in `deps/`: our SDK uses the application's copy when it has
+  one, and ours otherwise. Their compiled modules cannot be copied under another name (below), and our SDK works on
+  every version an application can run that the dependency check lets through:
+  - psutil: only the system metrics instrumentation uses it, which checks the version it supports and otherwise turns
+    itself off.
+  - protobuf, and googleapis-common-protos in the same `google` namespace: our SDK exports correctly, on the compiled
+    backend, on protobuf 4.21 and later (5 and later on Python 3.14). `all-dependencies.txt` lists that minimum, so an
+    older protobuf is skipped with reason `dependency_conflict`. protobuf 3.x is unsupported upstream; 3.19 and older
+    lack what OpenTelemetry's generated code imports, and 3.20 has no compiled backend on Python 3.11 and later.
+    protobuf 4.x does not run on Python 3.14, for the application either.
 
 A top-level entry both an OpenTelemetry and a general distribution install fails the build.
 
 The import rewrite sees only import statements. `private_copies.py` also carries hand fixes for code that names these
-libraries in strings (certifi finding `cacert.pem`, requests aliasing `requests.packages`, protobuf choosing its
-backend, the distro's check for Dynamic Instrumentation's `bytecode`), and checks the result: a hand fix that no longer
+libraries in strings (certifi finding `cacert.pem`, requests aliasing `requests.packages`, the distro's check for
+Dynamic Instrumentation's `bytecode`), and checks the result: a hand fix that no longer
 applies exactly, an import or string module reference left naming a general library, or a compiled module it cannot
 handle fails the build, so that a dependency update cannot change behavior silently.
 
 Compiled modules name their package in C, so they cannot simply be copied under another name. Those with a pure-Python
 version next to them (wrapt, charset_normalizer, PyYAML) are dropped from the private copies; pure Python is what these
-libraries already run on every Python the payload's binaries were not built for. protobuf's upb backend, which every
-OTLP export uses, is rebuilt from protobuf's source distribution under the private name, with the stable ABI so that
-one module serves every supported Python. `build.sh` therefore needs a C compiler and PyPI (or `ADOT_PROTOBUF_SDIST`
-naming the source distribution) when the payload contains protobuf.
+libraries already run on every Python the payload's binaries were not built for. A library whose compiled module has
+no pure-Python version is shared with the application instead (`SHARED_WITH_APPLICATION`); any other compiled module
+fails the build.
 
 `deps/` is placed at the end of `sys.path` once, at startup. A directory the application adds after that
 (`site.addsitedir`, `sys.path.append`) comes after it, so for that directory our copies in `deps/` still come first, as
@@ -95,7 +101,9 @@ The operator sets `PYTHONPATH=<payload>/opentelemetry/instrumentation/auto_instr
 built with, so these must be the payload's copies; a different version earlier on `sys.path` (for example from the
 customer's `PYTHONPATH`) deactivates auto-instrumentation instead of letting it start half-broken. General libraries
 are not listed: the SDK uses its private copies, so the application's versions do not change which applications are
-instrumented.
+instrumented. The exception is protobuf, which the SDK shares with the application: the oldest version it runs on is
+listed (`protobuf>=4.21`, and `protobuf>=5` on Python 3.14), so that an older one is skipped with a reason that names it
+(`dependency conflicts: protobuf (requires >=4.21, found 3.20.3)`) instead of failing initialization.
 
 ## Patches
 

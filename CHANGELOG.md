@@ -25,9 +25,11 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
   `.results/<container>` and one `[aws-instrumentation]` stderr line, and removes the operator's variables
   ([#1002](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1002))
 - fix: the operator auto-instrumentation image no longer replaces an application's own general libraries (urllib3,
-  requests, certifi, protobuf, ...) with its bundled versions, and the SDK no longer runs on the application's: the SDK
-  imports private copies of them (`_adot_private`), and the originals come after the application's packages, for
-  applications that import a library they never installed. The OpenTelemetry packages still come first
+  requests, certifi, ...) with its bundled versions, and the SDK no longer runs on the application's: the SDK imports
+  private copies of them (`_adot_private`), and the originals come after the application's packages, for applications
+  that import a library they never installed. The OpenTelemetry packages still come first. protobuf and psutil are
+  shared with the application, whose version wins; an application with protobuf older than 4.21 (older than 5 on
+  Python 3.14) is not instrumented, with reason `dependency_conflict`
   ([#1002](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1002))
 
 ## v0.24.0 - 2026-11-20
