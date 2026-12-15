@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import math
 import subprocess
 import sys
 from base64 import b64encode
@@ -176,16 +177,30 @@ class TestInstrumentationUtils(TestCase):
             call_count[0] += 1
             return wrapped_fn(*args, **kwargs)
 
-        try_wrap("json", "dumps", wrapper)
+        self.assertTrue(try_wrap("json", "dumps", wrapper))
         json.dumps({"test": True})
         self.assertEqual(call_count[0], 1)
         try_unwrap(json, "dumps")
 
     def test_try_wrap_nonexistent_module(self):
-        try_wrap("nonexistent_module_xyz_123", "func", lambda *a, **k: None)
+        self.assertFalse(try_wrap("nonexistent_module_xyz_123", "func", lambda *a, **k: None))
 
     def test_try_wrap_with_should_wrap_false(self):
-        try_wrap("json", "dumps", lambda *a, **k: None, should_wrap=lambda: False)
+        self.assertFalse(try_wrap("json", "dumps", lambda *a, **k: None, should_wrap=lambda: False))
+
+    def test_serialize_non_finite_floats_as_strings(self):
+        data = {"inf": float("inf"), "neg": [float("-inf")], "nested": {"nan": (1.5, float("nan"))}}
+        result = serialize_to_json_string(data)
+        self.assertEqual(
+            json.loads(result, parse_constant=self._reject_json_constant),
+            {"inf": "Infinity", "neg": ["-Infinity"], "nested": {"nan": [1.5, "NaN"]}},
+        )
+        self.assertEqual(serialize_to_json_string(float("inf")), '"Infinity"')
+        self.assertEqual(serialize_to_json_string(float("nan")), '"NaN"')
+
+    @staticmethod
+    def _reject_json_constant(constant: str) -> None:
+        raise ValueError(f"{constant} is not valid JSON")
 
     def test_serialize_non_serializable(self):
         obj = object()
@@ -214,6 +229,20 @@ class TestInstrumentationUtils(TestCase):
         self.assertEqual(to_tool_attribute_value(3.14), 3.14)
         self.assertEqual(to_tool_attribute_value(True), True)
         self.assertEqual(to_tool_attribute_value(b"raw"), b"raw")
+
+    def test_to_tool_attribute_value_non_finite_floats_as_strings(self):
+        result = to_tool_attribute_value({"score": float("nan"), "bounds": (float("-inf"), 1.5, float("inf"))})
+        self.assertEqual(
+            json.loads(result, parse_constant=self._reject_json_constant),
+            {"score": "NaN", "bounds": ["-Infinity", 1.5, "Infinity"]},
+        )
+        # A bare float is a valid attribute value as it is
+        self.assertTrue(math.isinf(to_tool_attribute_value(float("inf"))))
+
+    def test_to_tool_attribute_value_self_reference(self):
+        cyclic = {}
+        cyclic["self"] = cyclic
+        self.assertEqual(to_tool_attribute_value(cyclic), str(cyclic))
 
     def test_to_tool_attribute_value_none(self):
         self.assertIsNone(to_tool_attribute_value(None))
