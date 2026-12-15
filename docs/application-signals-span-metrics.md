@@ -29,13 +29,17 @@ agent's `:4316/v1/traces`.
 **Remove `OTEL_METRICS_EXPORTER=none`.** The Application Signals setup also sets `OTEL_METRICS_EXPORTER=none`, and an
 explicit value always wins over a mode default. With `none`, `dual` and `v2` log a warning and emit no span metrics
 (see the rules below); with `v2` the service then emits no request metrics at all. For `dual` and `v2`, unset it or
-set it to `otlp`.
+set it to `otlp`. On Amazon EKS, set `OTEL_METRICS_EXPORTER=otlp` on the workload: the CloudWatch agent operator only
+skips the variables a container already sets to a non-empty value, and injects `none` otherwise.
 
-**For `v2`, also set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.** The Application Signals setup sets it to the agent's
-`:4316/v1/traces`, which wins over the `v2` default. Set it explicitly to the agent's `:4318/v1/traces`, on Amazon EKS
-for example `http://cloudwatch-agent.amazon-cloudwatch:4318/v1/traces` in the container's environment, which takes
-precedence over the value the operator injects. Leaving it unset only works when nothing sets it and the agent runs on
-`localhost`. This needs Transaction Search (see
+**For `v2`, set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` on the workload.** The Application Signals setup sets it to the
+agent's `:4316/v1/traces`: on Amazon EKS the CloudWatch agent operator injects
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://<cloudwatch-agent-service>:4316/v1/traces` into auto-instrumented Python
+pods. The distro treats that value as explicit, so it wins over the `v2` default and `v2` traces would quietly stay on
+`:4316`. Set it on the workload to the CloudWatch agent's `:4318` host, on Amazon EKS for example
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://cloudwatch-agent.amazon-cloudwatch:4318/v1/traces` in the container's
+environment; the operator does not inject a variable the container already sets to a non-empty value. Leaving it unset
+only works when nothing sets it and the agent runs on `localhost`. This needs Transaction Search (see
 [CloudWatch agent requirements](#cloudwatch-agent-requirements-for-dual-and-v2)).
 
 ```shell
@@ -90,10 +94,13 @@ Transaction Search); the Application Signals metrics endpoint is not used.
 Rules:
 
 - **Explicit settings always win.** A mode default is only applied when you left the setting unset; an empty value
-  counts as unset. A generic `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_PROTOCOL` counts as set for the
-  metrics (and, in `v2`, traces) defaults. With a gRPC protocol the distro does not default the `:4318` OTLP/HTTP
-  endpoints. The distro's other defaults come first: with `AGENT_OBSERVABILITY_ENABLED=true` its exporter and
-  endpoint defaults (`awsemf` metrics, X-Ray OTLP traces) apply instead.
+  counts as unset. A generic `OTEL_EXPORTER_OTLP_ENDPOINT` counts as set: with it, the distro defaults neither the
+  metrics endpoint nor, in `v2`, the traces endpoint. A generic `OTEL_EXPORTER_OTLP_PROTOCOL` only counts as set for
+  the metrics protocol default. The `:4318` endpoint defaults are skipped only when the protocol in effect for the
+  signal (`OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, else the generic one) is
+  `grpc`; with `http/protobuf`, which the distro defaults and the CloudWatch agent operator sets, they still apply.
+  The distro's other defaults come first: with `AGENT_OBSERVABILITY_ENABLED=true` its exporter and endpoint defaults
+  (`awsemf` metrics, X-Ray OTLP traces) apply instead.
 - **Invalid values** log a warning and behave as `v1`. The resolved mode is logged once at `INFO`
   (`CloudWatch APM mode: dual`).
 - **Without Application Signals** (`OTEL_AWS_APPLICATION_SIGNALS_ENABLED` unset or `false`) the mode is ignored:
