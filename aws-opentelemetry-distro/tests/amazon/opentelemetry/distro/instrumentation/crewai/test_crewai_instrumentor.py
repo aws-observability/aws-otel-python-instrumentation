@@ -1744,7 +1744,7 @@ class TestCrewAIInstrumentor(TestCase):
                 invocations.clear()
                 self._kickoff_text_tool_crew(bad_tool, use_async)
 
-                self.assertGreater(len(invocations), 1, "CrewAI did not retry the failed tool call")
+                self.assertEqual(len(invocations), 6, "CrewAI did not retry the failed tool call")  # 3 attempts x 2
                 (tool_span,) = self._spans("execute_tool bad_tool")
                 self.assertEqual(tool_span.status.status_code, StatusCode.ERROR)
                 self.assertEqual(tool_span.status.description, "Tool failed: x")
