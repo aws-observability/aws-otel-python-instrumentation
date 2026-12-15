@@ -34,6 +34,7 @@ def python_image(version):
         return f"python:{version}-slim"
     return f"public.ecr.aws/docker/library/python:{version}-slim"
 
+
 # Stands in for upstream's initialize(): records the call, and fails when FAKE_INITIALIZE=raise, the way upstream fails
 # (logged and swallowed by default, raised with swallow_exceptions=False).
 FAKE_INITIALIZE = """
