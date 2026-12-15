@@ -231,14 +231,23 @@ def operator_pythonpath(payload, *customer_entries):
 
 
 def run_python(
-    pythonpath, extra_env=None, script=STATE_SCRIPT, python=sys.executable, args=(), cwd=None, timeout=None
+    pythonpath,
+    extra_env=None,
+    script=STATE_SCRIPT,
+    python=sys.executable,
+    args=(),
+    cwd=None,
+    timeout=None,
+    program=None,
 ):  # pylint: disable=too-many-arguments
     """Start a Python process the way the operator would and return (state, stderr). ``timeout`` turns a process that
-    hangs into a failed test instead of a stuck test run."""
+    hangs into a failed test instead of a stuck test run. ``program`` (a script, or a zip archive run as one) runs
+    instead of ``script``, the way ``python <program>`` does."""
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"}
     env.update(extra_env or {})
+    command = [python, str(program)] if program else [python, "-c", script]
     result = subprocess.run(
-        [python, "-c", script, *args], capture_output=True, text=True, env=env, cwd=cwd, check=False, timeout=timeout
+        [*command, *args], capture_output=True, text=True, env=env, cwd=cwd, check=False, timeout=timeout
     )
     assert result.returncode == 0, result.stderr
     states = [line[len("STATE ") :] for line in result.stdout.splitlines() if line.startswith("STATE ")]

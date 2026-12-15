@@ -537,11 +537,12 @@ def _being_imported(name, module):
 
 def _forget_bundle_modules():
     # The bootstrap's own checks import from the bundle (its dependency-conflict check uses the bundle's packaging
-    # library). Once the bundle is off sys.path, the application must import its own copies, or none.
+    # library). Once the bundle is off sys.path, the application must import its own copies, or none. What a teardown
+    # kept (see _modules_to_keep) stays.
     names = [
         name
         for name, module in list(sys.modules.items())
-        if not _being_imported(name, module) and _loaded_from_bundle(module)
+        if name not in _kept_modules and not _being_imported(name, module) and _loaded_from_bundle(module)
     ]
     for name in names:
         sys.modules.pop(name, None)
@@ -563,6 +564,78 @@ def _new_modules(snapshot):
         elif _loaded_from_bundle(module):
             names.append(name)
     return names
+
+
+# The modules the teardown kept, which _forget_bundle_modules leaves too.
+_kept_modules = set()
+
+
+def _protobuf_generated(module):
+    # Generated protobuf code (a *_pb2 module): its DESCRIPTOR is a FileDescriptor, of whichever protobuf backend.
+    try:
+        descriptor_class = type(vars(module).get("DESCRIPTOR"))
+        return descriptor_class.__name__ == "FileDescriptor" and descriptor_class.__module__.split(".")[0] == "google"
+    except Exception:
+        return False
+
+
+def _modules_to_keep(names):
+    """Of the modules the teardown would remove, those it keeps: generated protobuf code loaded on the application's
+    protobuf, and the packages above it. Our SDK shares the application's protobuf, so its .proto files (those of our
+    opentelemetry-proto) are registered in that protobuf's descriptor pool, which cannot forget a file. Removed, they
+    would make the application's own copy of the same files (which its own OTLP exporter installs) a duplicate that
+    protobuf refuses. Kept, ours are what the application imports, as after an ordinary start. On our own protobuf
+    (the bundle's copy, which the teardown removes with its pool), nothing is kept."""
+    protobuf = sys.modules.get("google.protobuf")
+    if protobuf is None or _loaded_from_bundle(protobuf):
+        return set()
+    kept = set()
+    for name in names:
+        if _protobuf_generated(sys.modules.get(name)):
+            parts = name.split(".")
+            kept.update(".".join(parts[:end]) for end in range(1, len(parts) + 1))
+    return kept.intersection(names)
+
+
+class _PathWithoutBundle:
+    """The search path of a namespace package the teardown kept (opentelemetry, above our generated protobuf code)
+    without the bundle's directories, recomputed on every lookup like the path it wraps: the application's own modules
+    in that namespace come from its own directories."""
+
+    def __init__(self, path):
+        self._path = path
+
+    def _entries(self):
+        return [entry for entry in self._path if not _inside(entry, BUNDLE_ROOT)]
+
+    def __iter__(self):
+        return iter(self._entries())
+
+    def __len__(self):
+        return len(self._entries())
+
+    def __getitem__(self, index):
+        return self._entries()[index]
+
+    def __contains__(self, item):
+        return item in self._entries()
+
+    def __repr__(self):
+        return "_PathWithoutBundle(%r)" % (self._entries(),)
+
+
+def _detach_kept_packages(kept, removed):
+    # A kept package must not lead to a removed module: its attribute for one goes (an application's "import
+    # opentelemetry.trace" sets it again to its own), and a kept namespace package stops searching the bundle.
+    for name in removed:
+        parent, _, child = name.rpartition(".")
+        package = sys.modules.get(parent) if parent in kept else None
+        if package is not None and getattr(package, child, None) is sys.modules.get(name):
+            _attempt(delattr, package, child)
+    for name in kept:
+        package = sys.modules.get(name)
+        if package is not None and getattr(package, "__file__", None) is None and hasattr(package, "__path__"):
+            _attempt(setattr, package, "__path__", _PathWithoutBundle(package.__path__))
 
 
 def _uninstrument(objects):
@@ -811,9 +884,18 @@ def _teardown(snapshot):
     _attempt(_restore_logging, snapshot, set(module_names))
     _attempt(_restore_interpreter, snapshot, module_names)
     _attempt(_restore_environ, snapshot)
-    # 6. Our modules, so that the application imports its own copies (or none). Decided first, then removed.
-    # Decided again now: the threads joined above can have imported more of ours while they finished.
-    _attempt(_remove_modules, _new_modules(snapshot))
+    # 6. Our modules, so that the application imports its own copies (or none), except generated protobuf code the
+    # application's protobuf cannot forget (see _modules_to_keep). Decided first, then removed. Decided again now: the
+    # threads joined above can have imported more of ours while they finished.
+    try:
+        names = _new_modules(snapshot)
+        kept = _modules_to_keep(names)
+        removed = [name for name in names if name not in kept]
+        _detach_kept_packages(kept, removed)
+        _kept_modules.update(kept)
+    except Exception:
+        removed = _new_modules(snapshot)
+    _attempt(_remove_modules, removed)
     try:
         import importlib
 

@@ -576,6 +576,43 @@ def test_failed_initialization_keeps_what_the_applications_libraries_changed(rea
     assert "OTEL_PYTHON_DISTRO" not in state["environ"]
 
 
+# Reported in review: our SDK shares the application's protobuf, so initialization registers the .proto files of our
+# opentelemetry-proto in its descriptor pool, which cannot forget a file. Removing our generated modules after a failed
+# initialization made the application's own copy (which its own OTLP exporter installs) a duplicate: "duplicate file
+# name opentelemetry/proto/common/v1/common.proto". Both import forms, because the bare one also needs the package
+# above the kept modules to point at them.
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "from opentelemetry.proto.common.v1 import common_pb2",
+        "import opentelemetry.proto.common.v1.common_pb2\ncommon_pb2 = opentelemetry.proto.common.v1.common_pb2",
+    ],
+)
+def test_failed_initialization_leaves_the_application_its_own_opentelemetry_proto(
+    real_payload, receiver, tmp_path, statement
+):
+    # Installed first: pip install --target skips a top-level directory that already exists (opentelemetry/).
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--quiet", "--target", str(tmp_path / "application-site-packages"),
+         "opentelemetry-proto==1.30.0", "protobuf==5.29.5"],
+        check=True, capture_output=True, text=True,
+    )  # fmt: skip
+    site = failing_instrumentor_site(tmp_path)
+    script = APPLICATION_STATE_SCRIPT.replace(
+        'print("STATE "',
+        statement + "\nserialized = common_pb2.AnyValue(string_value='x').SerializeToString()\nprint(\"STATE \"",
+    ).replace('"environ": dict(os.environ),', '"environ": dict(os.environ), "serialized": len(serialized),')
+    state, stderr, _ = _run_application(real_payload, receiver, tmp_path, fail=True, script=script, site=site)
+    assert "reason=init_failed" in stderr
+    assert state["serialized"] > 0
+    # The rest is still undone, and the application's other opentelemetry packages come from its own site-packages.
+    assert state["threads"] == ["MainThread"]
+    assert not state["urllib_patched"]
+    assert state["payload_on_sys_path"] == []
+    assert state["application_import"] == [str(site / "opentelemetry")]
+    assert "OTEL_PYTHON_DISTRO" not in state["environ"]
+
+
 def test_every_variable_the_distro_sets_is_one_the_teardown_undoes():
     """The teardown undoes OTEL_* variables and OUR_OTHER_VARIABLES; a variable the distro starts setting under another
     name would stay behind after a failed initialization."""

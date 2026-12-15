@@ -1,15 +1,17 @@
 --- a/sitecustomize.py
 +++ b/sitecustomize.py
-@@ -12,7 +12,7 @@
+@@ -11,8 +11,8 @@
+ # IMPORTANT: This file must be valid Python 2.7+ so that it can be parsed without crashing
  # older interpreters. The version gate below prevents execution on unsupported versions.
  
- from os import environ, pathsep
+-from os import environ, pathsep
 -from os.path import dirname, isfile, join, normpath
-+from os.path import dirname, isdir, isfile, join, normpath
++from os import environ, getcwd, pathsep
++from os.path import abspath, dirname, isdir, isfile, join, normpath, realpath
  # sys is imported as a module, unlike everything else here, because
  # _log_cannot_auto_instrument_warning probes it with hasattr: sys.argv is
  # absent under some embedded interpreters, where "from sys import argv" would
-@@ -236,8 +236,76 @@
+@@ -236,8 +236,129 @@
      environ["PYTHON_AUTO_INSTRUMENTATION_AGENT_PATH_PREFIX"] = ""
  
      path[:] = [entry for entry in path if normpath(entry) != normalized_site]
@@ -30,8 +32,8 @@
 +    path[:] = [entry for entry in path if normpath(entry) != normalized_deps]
 +    path.append(deps)
 +    _log_debug("using general libraries from {}, after the application's".format(deps))
- 
- 
++
++
 +class _AdotOpentelemetryPath(object):
 +    # ADOT patch 0006: the opentelemetry namespace's __path__. Python recomputes a namespace package's path whenever
 +    # sys.path changes, so an application that moves its own site-packages forward later would get every
@@ -49,10 +51,10 @@
 +        for entry in path:
 +            if not isinstance(entry, str):
 +                continue
-+            candidate = join(entry or ".", "opentelemetry")
-+            if normpath(candidate) not in seen and isdir(candidate):
-+                seen.add(normpath(candidate))
-+                entries.append(candidate)
++            for candidate in _adot_opentelemetry_portions(entry):
++                if normpath(candidate) not in seen:
++                    seen.add(normpath(candidate))
++                    entries.append(candidate)
 +        return entries
 +
 +    def __iter__(self):
@@ -71,6 +73,18 @@
 +        return "_AdotOpentelemetryPath({!r})".format(self._entries())
 +
 +
++def _adot_opentelemetry_portions(entry):
++    # ADOT patch 0006: the opentelemetry directories a sys.path entry provides, found the way the import system finds
++    # them: in a directory, or inside a zip archive (an application run as a zipapp).
++    try:
++        from pkgutil import get_importer
++        finder = get_importer(entry)
++        spec = finder.find_spec("opentelemetry") if finder is not None else None
++        return list(spec.submodule_search_locations or []) if spec is not None else []
++    except Exception:
++        return []
+ 
+ 
 +def _adot_pin_opentelemetry_namespace():
 +    # ADOT patch 0006: see _AdotOpentelemetryPath. Only a namespace package's path moves with sys.path.
 +    try:
@@ -83,10 +97,51 @@
 +        _log_debug("cannot pin the opentelemetry namespace: {}: {}".format(type(e).__name__, e))
 +
 +
++def _adot_application_directory():
++    # ADOT patch 0006: the entry Python puts first on sys.path after this file ran, so that the dependency-conflict check
++    # sees what is installed there (a protobuf vendored next to the script with pip install --target): the script's
++    # directory, the directory or zip archive run as the script, or the working directory for -c, -m and the
++    # interactive interpreter. None in safe-path and isolated mode, where Python adds none.
++    try:
++        if getattr(sys.flags, "safe_path", False) or sys.flags.isolated:
++            return None
++        argv = getattr(sys, "argv", None) or [""]
++        if argv[0] in ("", "-c", "-m"):
++            return getcwd()
++        if isdir(argv[0]):
++            return abspath(argv[0])
++        import zipfile
++        if zipfile.is_zipfile(argv[0]):
++            return abspath(argv[0])
++        return dirname(realpath(argv[0]))
++    except Exception:
++        return None
++
++
++def _adot_check_dependencies(current_site, requirements_to_check, version_conflicts):
++    # ADOT patch 0006: the check with the application's directory (see _adot_application_directory) on sys.path, right
++    # after the bundle: the bundle's OpenTelemetry stays ahead of it, as the pinned namespace keeps it at run time, and
++    # what the directory holds comes before the application's site-packages, as it will for the application.
++    application_directory = _adot_application_directory()
++    normalized_site = normpath(current_site)
++    position = next((index + 1 for index, entry in enumerate(path) if normpath(entry) == normalized_site), len(path))
++    if application_directory is not None:
++        path.insert(position, application_directory)
++    try:
++        for req_string in requirements_to_check:
++            _check_dependency_version_conflict(req_string, version_conflicts)
++    finally:
++        if application_directory is not None:
++            for index, entry in enumerate(path):
++                if entry is application_directory:
++                    del path[index]
++                    break
++
++
  def _normalized_package_name(name):
      # PEP 503: runs of "-", "_" and "." collapse to a single "-", lowercased.
      # importlib.metadata normalizes the name a distribution is looked up by, but
-@@ -574,6 +642,7 @@
+@@ -574,6 +695,7 @@
      _log_debug("checking for dependency conflicts")
  
      path.insert(site_index, current_site)
@@ -94,7 +149,18 @@
  
      version_conflicts = {}
      requirements_to_check = _read_all_dependencies()
-@@ -595,6 +664,8 @@
+@@ -584,8 +706,8 @@
+         return
+ 
+     # Check every requirement, not just up to the first conflict.
+-    for req_string in requirements_to_check:
+-        _check_dependency_version_conflict(req_string, version_conflicts)
++    # ADOT patch 0006: with the application's directory on sys.path.
++    _adot_check_dependencies(current_site, requirements_to_check, version_conflicts)
+ 
+     if not version_conflicts:
+         # ADOT patch 0003: do not set OTEL_{TRACES,METRICS,LOGS}_EXPORTER. The upstream bundle selects its vendored
+@@ -595,6 +717,8 @@
              _log_debug("importing and initializing the Python auto-instrumentation now")
              # ADOT patch 0005: record the state initialization starts from, so that a failure can return to it.
              _adot_hook("before_initialize")

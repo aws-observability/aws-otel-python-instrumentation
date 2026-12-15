@@ -7,10 +7,12 @@ import json
 import re
 import subprocess
 import sys
+import zipapp
 
 import pytest
 from conftest import (
     AUTO_INSTRUMENTATION,
+    STATE_SCRIPT,
     failing_instrumentor_site,
     operator_pythonpath,
     read_records,
@@ -303,6 +305,63 @@ def test_application_moving_its_packages_forward_later_keeps_our_opentelemetry(r
         script=script,
     )
     assert location.startswith(str(real_payload) + "/")
+
+
+NO_EXPORTERS = {"OTEL_TRACES_EXPORTER": "none", "OTEL_METRICS_EXPORTER": "none", "OTEL_LOGS_EXPORTER": "none"}
+
+
+# Reported in review: the namespace path added only directories, so an application run as a zip archive (a zipapp)
+# could not import the opentelemetry packages it ships inside it.
+def test_zip_application_keeps_its_own_opentelemetry_packages(real_payload, tmp_path):
+    source = tmp_path / "application"
+    (source / "opentelemetry" / "semconv_ai").mkdir(parents=True)
+    (source / "opentelemetry" / "semconv_ai" / "__init__.py").write_text("SOURCE = 'application'\n")
+    (source / "__main__.py").write_text(
+        "import json, opentelemetry.semconv_ai as semconv_ai, opentelemetry.trace as trace\n"
+        "print('STATE ' + json.dumps([semconv_ai.SOURCE, trace.__file__]))\n"
+    )
+    archive = tmp_path / "application.pyz"
+    zipapp.create_archive(source, archive)
+    state, _ = run_python(operator_pythonpath(real_payload), NO_EXPORTERS, program=archive)
+    assert state[0] == "application"
+    # Our OpenTelemetry modules still come first.
+    assert state[1].startswith(str(real_payload) + "/")
+
+
+def _application_directory_with_protobuf(tmp_path, version):
+    """A directory with a protobuf installed in it (pip install --target next to the script) and the script."""
+    application = tmp_path / "application"
+    write_distribution(application, f"protobuf-{version}", "protobuf", version)
+    (application / "app.py").write_text(STATE_SCRIPT)
+    return application
+
+
+# Reported in review: Python puts the script's directory (or, for -c and -m, the working directory) on sys.path only
+# after sitecustomize ran, so the check for the oldest protobuf our SDK runs on did not see a protobuf installed there.
+# Our protobuf then served the application's generated code for protobuf 3.x, which fails on it.
+@pytest.mark.parametrize("started_as", ["script", "-c"])
+def test_old_protobuf_in_the_applications_directory_deactivates(real_payload, tmp_path, started_as):
+    application = _application_directory_with_protobuf(tmp_path, "3.20.3")
+    program = application / "app.py" if started_as == "script" else None
+    state, stderr = run_python(operator_pythonpath(real_payload), NO_EXPORTERS, program=program, cwd=application)
+    assert "reason=dependency_conflict" in stderr
+    assert "protobuf" in stderr
+    assert state["pythonpath"] is None or str(real_payload) not in state["pythonpath"]
+
+
+# Controls for the test above: a protobuf our SDK runs on in the same place, and an old one in a directory Python does
+# not put on sys.path (safe-path mode), leave the application instrumented.
+def test_supported_protobuf_in_the_applications_directory_does_not_deactivate(real_payload, tmp_path):
+    application = _application_directory_with_protobuf(tmp_path, "6.33.5")
+    _, stderr = run_python(operator_pythonpath(real_payload), NO_EXPORTERS, program=application / "app.py")
+    assert "[aws-instrumentation]" not in stderr
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="safe-path mode (PYTHONSAFEPATH) is Python 3.11+")
+def test_old_protobuf_in_a_directory_python_does_not_add_does_not_deactivate(real_payload, tmp_path):
+    application = _application_directory_with_protobuf(tmp_path, "3.20.3")
+    _, stderr = run_python(operator_pythonpath(real_payload), dict(NO_EXPORTERS, PYTHONSAFEPATH="1"), cwd=application)
+    assert "[aws-instrumentation]" not in stderr
 
 
 # The tests below start the payload of the built operator image (the image_payload fixture), not the fake one: they
