@@ -77,9 +77,13 @@ OTEL_TRACES_SAMPLER=xray
 OTEL_TRACES_SAMPLER_ARG=endpoint=http://cloudwatch-agent.amazon-cloudwatch:2000
 ```
 
-`OTEL_METRICS_EXPORTER=otlp` and the traces endpoint are required on Amazon EKS, where the CloudWatch agent operator
-would otherwise inject `none` and `:4316`; elsewhere they are harmless. On a host set up with the Application Signals
-documentation, do the same with the agent on `localhost`: `OTEL_METRICS_EXPORTER=otlp` instead of `none`, and for `v2`
+On Amazon EKS, `OTEL_METRICS_EXPORTER=otlp`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and, for `v2`, the traces
+endpoint are required: the CloudWatch agent operator injects `none` and `:4316` and sets no metrics endpoint, so the
+distro's `localhost:4318` default would not reach the agent. Elsewhere they are harmless. The examples assume Linux
+nodes without TLS; use the scheme and host the operator injects for your cluster.
+
+On a host set up with the Application Signals documentation, do the same with the agent on `localhost`:
+`OTEL_METRICS_EXPORTER=otlp` instead of `none`, and for `v2`
 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4318/v1/traces`.
 
 ### CloudWatch agent requirements for `dual` and `v2`
@@ -96,7 +100,7 @@ documentation, do the same with the agent on `localhost`: `OTEL_METRICS_EXPORTER
   (scope `spanmetricsconnector`) from the *sampled* spans, alongside the processor's 100%-of-spans series (scope
   `cloudwatch.plugin.otel.span_metrics`). Until the connector skips marked spans, disable the agent's span metrics
   connector, or query with `"@instrumentation.@name"="cloudwatch.plugin.otel.span_metrics"`. `dual` sends traces to
-  `:4316` and is not affected. An agent-side fix is outside this change.
+  `:4316` under the Application Signals setup and is then not affected. An agent-side fix is outside this change.
 - **`v2` traces need Transaction Search.** `v2` sends traces as OTLP to the agent's `:4318`, and the agent forwards
   them to the X-Ray OTLP endpoint. That endpoint only accepts them when the account's trace segment destination is
   CloudWatch Logs (Transaction Search, `aws xray update-trace-segment-destination --destination CloudWatchLogs`).
@@ -112,7 +116,8 @@ Rules:
   metrics endpoint nor, in `v2`, the traces endpoint. A generic `OTEL_EXPORTER_OTLP_PROTOCOL` only counts as set for
   the metrics protocol default. The `:4318` endpoint defaults are only applied when the protocol in effect for the
   signal (`OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, else the generic one) is
-  `http/protobuf`, which the distro defaults and the CloudWatch agent operator sets; with `grpc` they are skipped.
+  `http/protobuf`, which the distro defaults and the CloudWatch agent operator sets; with any other protocol (for
+  example `grpc`) they are skipped.
   The distro's other defaults come first: with `AGENT_OBSERVABILITY_ENABLED=true` its exporter and endpoint defaults
   (`awsemf` metrics, X-Ray OTLP traces) apply instead.
 - **Invalid values** log a warning and behave as `v1`. The resolved mode is logged once at `INFO`
