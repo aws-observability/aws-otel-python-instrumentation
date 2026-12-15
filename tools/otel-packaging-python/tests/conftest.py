@@ -126,6 +126,9 @@ def operator_pythonpath(payload, *customer_entries):
 def run_python(pythonpath, extra_env=None, script=STATE_SCRIPT, python=sys.executable, args=()):
     """Start a Python process the way the operator would and return (state, stderr)."""
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"}
+    # A shared-library Python, like the one on some CI runners, cannot start without it.
+    if "LD_LIBRARY_PATH" in os.environ:
+        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
     env.update(extra_env or {})
     result = subprocess.run([python, "-c", script, *args], capture_output=True, text=True, env=env, check=False)
     assert result.returncode == 0, result.stderr
