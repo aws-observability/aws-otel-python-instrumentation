@@ -18,7 +18,7 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
   ([#968](https://github.com/aws-observability/aws-otel-python-instrumentation/issues/968))
 - fix(crewai): record one `execute_tool` span per tool call when CrewAI retries a tool that raised, instead of one
   span per attempt. The span is an error only if the last attempt fails.
-  ([#1001](https://github.com/aws-observability/aws-otel-python-instrumentation/issues/1001))
+  ([#1004](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1004))
 - fix: the operator auto-instrumentation image skips auto-instrumentation instead of breaking the application when it
   cannot start safely, for example on Python older than 3.10, using the OpenTelemetry Packaging bootstrap
   ([#986](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/986))
