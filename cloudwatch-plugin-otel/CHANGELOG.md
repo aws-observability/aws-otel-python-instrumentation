@@ -10,6 +10,12 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- Add response peer: servers return their `service.name` in the `x-otel-service-name` response header (gRPC: initial
+  metadata), and clients record it as `peer.service.name` on CLIENT spans, on the upstream `http.client.*` metrics
+  and as a span metrics dimension, so each CLIENT span-metric series is a service graph edge. Always on; it runs
+  even with `CW_PLUGIN_GENAI_ENABLED=false`. The plugin now instruments the supported HTTP client libraries from its
+  pre-instrument hook, with its own response hooks
+  ([#TBD](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/TBD))
 - Add GenAI observability: activate the upstream LangChain instrumentation when only `langchain-core` is installed,
   and honor `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` for util-genai instrumentations (content capture
   is never enabled by default). Privacy: if you already set it to `true`, util-genai instrumentations now capture
