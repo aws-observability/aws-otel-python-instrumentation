@@ -23,7 +23,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, ALWAYS_ON
 from opentelemetry.test.globals_test import reset_metrics_globals, reset_trace_globals
 
 HEADER = "x-otel-service-name"
-PEER = "peer.service.name"
+PEER = "service.peer.name"
 OWN_NAME = "svc-under-test"
 
 

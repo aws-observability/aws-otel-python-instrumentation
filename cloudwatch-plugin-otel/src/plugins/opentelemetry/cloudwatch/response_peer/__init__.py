@@ -6,7 +6,7 @@
   same key in the initial metadata). The name comes from the SDK resource; without a real ``service.name`` (unset,
   or ``unknown_service*``) no header is sent.
 * Client side (``clients``): the caller reads it (first comma-separated value, ``[A-Za-z0-9._-]{1,128}``) and sets
-  ``peer.service.name`` on its CLIENT span and on the upstream ``http.client.*`` metrics. Span metrics copy the
+  ``service.peer.name`` on its CLIENT span and on the upstream ``http.client.*`` metrics. Span metrics copy the
   attribute, so each client series is a service graph edge without traces.
 
 The span metrics instrumentor makes unsampled spans RECORD_ONLY, so they get the attribute too.

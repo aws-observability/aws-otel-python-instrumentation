@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Client side against local HTTP servers: ``peer.service.name`` on the client span, on every upstream
+"""Client side against local HTTP servers: ``service.peer.name`` on the client span, on every upstream
 ``http.client.*`` metric and on the span metrics, for each client library, sampled or not, in every semconv mode."""
 import asyncio
 import concurrent.futures

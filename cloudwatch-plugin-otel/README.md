@@ -62,11 +62,11 @@ no setting yet.
   `service.name`; when it is unset (`unknown_service*`) no header is sent. Flask, Django, FastAPI, Starlette,
   raw ASGI and WSGI apps, Falcon, Pyramid, Tornado, aiohttp and gRPC (sync and asyncio) are supported.
 - **Client:** the caller records the first comma-separated value of that header, if it matches
-  `[A-Za-z0-9._-]{1,128}`, as `peer.service.name` on its CLIENT span, and on every metric the upstream HTTP client
+  `[A-Za-z0-9._-]{1,128}`, as `service.peer.name` on its CLIENT span, and on every metric the upstream HTTP client
   instrumentation records (`http.client.request.duration`, `http.client.duration`, request/response size). requests,
   urllib3, httpx (sync and async), aiohttp, urllib, the Tornado HTTP client and gRPC (sync and asyncio, spans
   only) are supported.
-- **Span metrics** carry `peer.service.name` as a dimension, so each CLIENT series of
+- **Span metrics** carry `service.peer.name` as a dimension, so each CLIENT series of
   `traces.span.metrics.*` is a service graph edge. Unsampled spans count too (see above).
 
 The header is sent to every caller and holds only the service name. Responses produced by the server software

@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Client side: read ``x-otel-service-name`` from responses and record it as ``peer.service.name`` on the client
+"""Client side: read ``x-otel-service-name`` from responses and record it as ``service.peer.name`` on the client
 span and on every ``http.client.*`` metric the upstream instrumentation records.
 
 Runs from the pre-instrument hook, before the instrumentor entry points: each supported HTTP client library that

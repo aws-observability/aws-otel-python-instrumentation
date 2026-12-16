@@ -472,7 +472,7 @@ class TestSpanMetricsConnectorDerivedAttributes(SpanMetricsConnectorTestBase):
         self.assertNotIn("network.peer.address", calls.attributes)
 
     def test_peer_service_name_copied(self):
-        """peer.service.name (the callee's own service.name, from the response peer feature) is a dimension, so
+        """service.peer.name (the callee's own service.name, from the response peer feature) is a dimension, so
         each CLIENT series names both ends of a service graph edge."""
         calls = self.record_span(
             "peer-service",

@@ -11,7 +11,7 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 ## Unreleased
 
 - Add response peer: servers return their `service.name` in the `x-otel-service-name` response header (gRPC: initial
-  metadata), and clients record it as `peer.service.name` on CLIENT spans, on the upstream `http.client.*` metrics
+  metadata), and clients record it as `service.peer.name` on CLIENT spans, on the upstream `http.client.*` metrics
   and as a span metrics dimension, so each CLIENT span-metric series is a service graph edge. Always on; it runs
   even with `CW_PLUGIN_GENAI_ENABLED=false`. The plugin now instruments the supported HTTP client libraries from its
   pre-instrument hook, with its own response hooks

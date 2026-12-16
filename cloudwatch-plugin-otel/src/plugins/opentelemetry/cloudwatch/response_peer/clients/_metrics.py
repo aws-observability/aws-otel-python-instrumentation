@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""``peer.service.name`` on the metrics the upstream HTTP client instrumentations record.
+"""``service.peer.name`` on the metrics the upstream HTTP client instrumentations record.
 
 A response hook cannot add metric attributes, so the instrumentation gets a delegating ``meter_provider`` (a
 documented ``instrument()`` kwarg) whose ``http.client.*`` instruments (``http.client.request.duration``, the old
