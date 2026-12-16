@@ -8,3 +8,18 @@ opentelemetry-instrumentation-flask==0.63b0
 opentelemetry-instrumentation-requests==0.63b0
 opentelemetry-instrumentation-sqlalchemy==0.63b0
 opentelemetry-instrumentation-sqlite3==0.63b0
+# response peer: the client and server instrumentations it hooks into
+opentelemetry-instrumentation-urllib3==0.63b0
+opentelemetry-instrumentation-httpx==0.63b0
+opentelemetry-instrumentation-aiohttp-client==0.63b0
+opentelemetry-instrumentation-urllib==0.63b0
+opentelemetry-instrumentation-tornado==0.63b0
+opentelemetry-instrumentation-grpc==0.63b0
+opentelemetry-instrumentation-django==0.63b0
+opentelemetry-instrumentation-asgi==0.63b0
+opentelemetry-instrumentation-wsgi==0.63b0
+opentelemetry-instrumentation-starlette==0.63b0
+opentelemetry-instrumentation-fastapi==0.63b0
+opentelemetry-instrumentation-falcon==0.63b0
+opentelemetry-instrumentation-pyramid==0.63b0
+opentelemetry-instrumentation-aiohttp-server==0.63b0

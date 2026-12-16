@@ -10,6 +10,21 @@ opentelemetry-instrumentation-flask
 opentelemetry-instrumentation-requests
 opentelemetry-instrumentation-sqlalchemy
 opentelemetry-instrumentation-sqlite3
+# response peer: the client and server instrumentations it hooks into
+opentelemetry-instrumentation-urllib3
+opentelemetry-instrumentation-httpx
+opentelemetry-instrumentation-aiohttp-client
+opentelemetry-instrumentation-urllib
+opentelemetry-instrumentation-tornado
+opentelemetry-instrumentation-grpc
+opentelemetry-instrumentation-django
+opentelemetry-instrumentation-asgi
+opentelemetry-instrumentation-wsgi
+opentelemetry-instrumentation-starlette
+opentelemetry-instrumentation-fastapi
+opentelemetry-instrumentation-falcon
+opentelemetry-instrumentation-pyramid
+opentelemetry-instrumentation-aiohttp-server
 opentelemetry-instrumentation-genai-langchain
 langchain-core
 langgraph
