@@ -23,6 +23,17 @@ TOOL_DIRECTORY = Path(__file__).resolve().parent.parent
 REPOSITORY_ROOT = TOOL_DIRECTORY.parent.parent
 BUILD_SCRIPT = TOOL_DIRECTORY / "build.sh"
 AUTO_INSTRUMENTATION = Path("opentelemetry", "instrumentation", "auto_instrumentation")
+# ECR Public no longer mirrors these; they come from Docker Hub.
+_PYTHON_IMAGES_ONLY_ON_DOCKER_HUB = ("2.7", "3.5")
+
+
+def python_image(version):
+    """Docker's official slim python image for ``version`` ("3.9", say). From its ECR Public mirror where it has one:
+    Docker Hub limits anonymous pulls per address, and CI runners can share one (CodeBuild's do)."""
+    if version in _PYTHON_IMAGES_ONLY_ON_DOCKER_HUB:
+        return f"python:{version}-slim"
+    return f"public.ecr.aws/docker/library/python:{version}-slim"
+
 
 # Stands in for upstream's initialize(): records the call, and fails when FAKE_INITIALIZE=raise, the way upstream fails
 # (logged and swallowed by default, raised with swallow_exceptions=False).
@@ -230,6 +241,17 @@ def operator_pythonpath(payload, *customer_entries):
     return os.pathsep.join([str(payload / AUTO_INSTRUMENTATION), *map(str, customer_entries), str(payload)])
 
 
+def subprocess_environment(**variables):
+    """The few variables the operator starts an application with, plus ``variables``. Keeps LD_LIBRARY_PATH when it is
+    set: a Python built as a shared library (setup-python's, on runners where it is not installed at the path it was
+    built for) exits 127 without it, before running anything."""
+    env = {"PATH": os.environ.get("PATH", "")}
+    if "LD_LIBRARY_PATH" in os.environ:
+        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    env.update(variables)
+    return env
+
+
 def run_python(
     pythonpath,
     extra_env=None,
@@ -243,8 +265,7 @@ def run_python(
     """Start a Python process the way the operator would and return (state, stderr). ``timeout`` turns a process that
     hangs into a failed test instead of a stuck test run. ``program`` (a script, or a zip archive run as one) runs
     instead of ``script``, the way ``python <program>`` does."""
-    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"}
-    env.update(extra_env or {})
+    env = subprocess_environment(PYTHONPATH=pythonpath, PYTHONDONTWRITEBYTECODE="1", **(extra_env or {}))
     command = [python, str(program)] if program else [python, "-c", script]
     result = subprocess.run(
         [*command, *args], capture_output=True, text=True, env=env, cwd=cwd, check=False, timeout=timeout
@@ -255,20 +276,26 @@ def run_python(
     return json.loads(states[0]), result.stderr
 
 
+def _docker(*args):
+    """Run a docker command that must succeed, failing with docker's own error (a pull that failed, say) if not."""
+    result = subprocess.run(["docker", *args], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, f"docker {args[0]} failed: {result.stderr}"
+    return result.stdout.strip()
+
+
 def run_in_container(image, command, env=None, copy_in=(), copy_out=()):
     """Run ``command`` in a fresh ``image`` container and return the completed process.
 
     Files go in and out with ``docker cp`` rather than bind mounts: on CI runners whose Docker daemon does not share the
     job's filesystem (such as CodeBuild), a bind mount of a test's temporary directory comes up empty. ``copy_in`` and
     ``copy_out`` are (source, destination) pairs; ``copy_out`` runs after the command exits."""
-    create = ["docker", "create", "--network", "none"]
+    create = ["create", "--network", "none"]
     for name, value in (env or {}).items():
         create += ["-e", f"{name}={value}"]
-    container = subprocess.run([*create, image, *command], capture_output=True, text=True, check=True).stdout.strip()
+    container = _docker(*create, image, *command)
     try:
         for source, destination in copy_in:
-            copy = ["docker", "cp", str(source), f"{container}:{destination}"]
-            subprocess.run(copy, capture_output=True, check=True)
+            _docker("cp", str(source), f"{container}:{destination}")
         result = subprocess.run(["docker", "start", "--attach", container], capture_output=True, text=True, check=False)
         for source, destination in copy_out:
             subprocess.run(

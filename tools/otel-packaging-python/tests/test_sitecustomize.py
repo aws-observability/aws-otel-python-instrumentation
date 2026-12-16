@@ -15,6 +15,7 @@ from conftest import (
     STATE_SCRIPT,
     failing_instrumentor_site,
     operator_pythonpath,
+    python_image,
     read_records,
     run_in_container,
     run_python,
@@ -413,9 +414,9 @@ print("STATE " + json.dumps({
 """
 
 
-def _run_built_image(image_payload, python_image, copy_in=()):
+def _run_built_image(image_payload, image, copy_in=()):
     result = run_in_container(
-        python_image,
+        image,
         ["python", "-c", IMAGE_STATE_SCRIPT],
         env=OPERATOR_ENV,
         copy_in=[(image_payload, IMAGE_MOUNT), *copy_in],
@@ -427,7 +428,7 @@ def _run_built_image(image_payload, python_image, copy_in=()):
 
 
 def test_built_image_starts_auto_instrumentation_on_a_supported_python(image_payload):
-    state, stderr = _run_built_image(image_payload, "python:3.11-slim")
+    state, stderr = _run_built_image(image_payload, python_image("3.11"))
     assert "cannot auto-instrument" not in stderr
     assert state["distro_loaded"]
     assert state["tracer_provider"] == "opentelemetry.sdk.trace.TracerProvider"
@@ -440,7 +441,7 @@ def test_built_image_starts_auto_instrumentation_on_a_supported_python(image_pay
 def test_built_image_undoes_a_failed_initialization(image_payload, tmp_path):
     site_packages = "/usr/local/lib/python3.11/site-packages"
     application = failing_instrumentor_site(tmp_path)
-    state, stderr = _run_built_image(image_payload, "python:3.11-slim", copy_in=[(f"{application}/.", site_packages)])
+    state, stderr = _run_built_image(image_payload, python_image("3.11"), copy_in=[(f"{application}/.", site_packages)])
     assert (
         '[aws-instrumentation] SDK skipped: reason=init_failed detail="error when importing/initializing Python '
         'OpenTelemetry auto-instrumentation: RuntimeError: instrumentor failed on purpose"'
@@ -458,7 +459,7 @@ def test_built_image_skips_an_unsupported_python(image_payload, tmp_path):
     (own_urllib3 / "__init__.py").write_text("__version__ = '1.26.20'\n")
     site_packages = "/usr/local/lib/python3.9/site-packages"
     state, stderr = _run_built_image(
-        image_payload, "python:3.9-slim", copy_in=[(own_urllib3, f"{site_packages}/urllib3")]
+        image_payload, python_image("3.9"), copy_in=[(own_urllib3, f"{site_packages}/urllib3")]
     )
     assert 'SDK skipped: reason=python_version_unsupported detail="unsupported Python version: 3.9' in stderr
     assert not state["distro_loaded"]
