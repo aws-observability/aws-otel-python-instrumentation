@@ -15,7 +15,7 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
   and as a span metrics dimension, so each CLIENT span-metric series is a service graph edge. Always on; it runs
   even with `CW_PLUGIN_GENAI_ENABLED=false`. The plugin now instruments the supported HTTP client libraries from its
   pre-instrument hook, with its own response hooks
-  ([#TBD](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/TBD))
+  ([#1010](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1010))
 - Add GenAI observability: activate the upstream LangChain instrumentation when only `langchain-core` is installed,
   and honor `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` for util-genai instrumentations (content capture
   is never enabled by default). Privacy: if you already set it to `true`, util-genai instrumentations now capture
