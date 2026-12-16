@@ -57,6 +57,9 @@ def main():
     before = _state(provider, logger_provider)
 
     hide_frameworks(*FRAMEWORKS)
+    # Only `requests` is loaded, so keep span metrics out too: the response peer pre step instruments it early
+    # unless it is disabled.
+    os.environ["OTEL_PYTHON_DISABLED_INSTRUMENTATIONS"] = "span_metrics"
     _restrict_entry_points(("requests",))
     _load._load_instrumentors(DefaultDistro())
 

@@ -95,8 +95,10 @@ def _instrument_span_metrics_first() -> None:
     # pylint: disable-next=import-outside-toplevel
     from plugins.opentelemetry.cloudwatch.span_metrics.instrumentor import SpanMetricsInstrumentor
 
-    if instrumentation_disabled("span_metrics"):
-        return
+    from opentelemetry import trace  # pylint: disable=import-outside-toplevel
+
+    if instrumentation_disabled("span_metrics") or getattr(trace.get_tracer_provider(), "sampler", None) is None:
+        return  # disabled, or no SDK TracerProvider: no sampler to wrap (the loader reports that case itself)
     instrumentor = SpanMetricsInstrumentor()
     if instrumentor.is_instrumented_by_opentelemetry:
         return
