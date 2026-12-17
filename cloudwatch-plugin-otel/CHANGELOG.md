@@ -15,7 +15,10 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
   and as a span metrics dimension, so each CLIENT span-metric series is a service graph edge. Always on; it runs
   even with `CW_PLUGIN_GENAI_ENABLED=false`. The plugin now instruments the supported HTTP client libraries from its
   pre-instrument hook, with its own response hooks. The server side is off by default
-  (`CW_PLUGIN_RESPONSE_PEER_SEND=true` turns it on); the client side is on (`CW_PLUGIN_RESPONSE_PEER_READ`)
+  (`CW_PLUGIN_RESPONSE_PEER_SEND=true` turns it on); the client side is on (`CW_PLUGIN_RESPONSE_PEER_READ`).
+  Both switches can also be set in the declarative configuration file (`OTEL_CONFIG_FILE`) under
+  `instrumentation/development.python.cloudwatch.response_peer` (`send`, `read`), which wins over the environment
+  variables; the plugin registers a no-op `cloudwatch` instrumentor entry point for that section
   ([#1010](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1010))
 - Add GenAI observability: activate the upstream LangChain instrumentation when only `langchain-core` is installed,
   and honor `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` for util-genai instrumentations (content capture

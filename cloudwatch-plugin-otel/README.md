@@ -56,13 +56,35 @@ metrics are recorded.
 Each service tells its callers its own name, so client metrics name the service called (a service graph from
 metrics alone, no traces needed). It applies under auto-instrumentation (`opentelemetry-instrument`).
 
-| Environment variable | Default | Controls |
-|---|---|---|
-| `CW_PLUGIN_RESPONSE_PEER_SEND` | `false` | The server side: return this service's name to callers. Turn it on for internal services; keep it off for services reachable from outside, because the header reaches every caller. |
-| `CW_PLUGIN_RESPONSE_PEER_READ` | `true` | The client side: record the name the called service returned. |
+| Declarative config key | Environment variable | Default | Controls |
+|---|---|---|---|
+| `send` | `CW_PLUGIN_RESPONSE_PEER_SEND` | `false` | The server side: return this service's name to callers. Turn it on for internal services; keep it off for services reachable from outside, because the header reaches every caller. |
+| `read` | `CW_PLUGIN_RESPONSE_PEER_READ` | `true` | The client side: record the name the called service returned. |
 
-A side that is off installs nothing. A caller only learns a callee's name when the callee has
-`CW_PLUGIN_RESPONSE_PEER_SEND=true`.
+The keys live in the [declarative configuration](https://github.com/open-telemetry/opentelemetry-configuration)
+file named by `OTEL_CONFIG_FILE`:
+
+```yaml
+instrumentation/development:
+  python:
+    cloudwatch:
+      response_peer:
+        send: true                        # CW_PLUGIN_RESPONSE_PEER_SEND
+        read: ${RESPONSE_PEER_READ:-true} # CW_PLUGIN_RESPONSE_PEER_READ; ${VAR} substitution works
+```
+
+- **Precedence:** the YAML key wins. A key that is absent (or null, or the file, section or `OTEL_CONFIG_FILE` is
+  missing) falls back to the environment variable, and an unset environment variable to the default.
+- **Values:** `true`/`false`, as a boolean or a string (case-insensitive). Anything else logs a warning and the next
+  source applies.
+- **Reading:** the file is read once, at start-up, with `opentelemetry-configuration` (the SDK's own loader) if it is
+  installed, otherwise with PyYAML and the same `${VAR}`, `${VAR:-default}` and `$$` substitution rules. Neither
+  package is a dependency of this plugin; with neither installed the file is ignored with a warning. A file that
+  cannot be read or parsed logs one warning and the environment variables apply.
+- The plugin registers a no-op `opentelemetry_instrumentor` entry point named `cloudwatch`, so that
+  `opentelemetry-configuration` does not warn "Plugin 'cloudwatch' not found" for this section.
+
+A side that is off installs nothing. A caller only learns a callee's name when the callee has `send` on.
 
 - **Server:** every response carries `x-otel-service-name: <service.name>` (gRPC: the same key in the initial
   metadata), also for URLs excluded from tracing and for error responses. The name is the SDK resource's
