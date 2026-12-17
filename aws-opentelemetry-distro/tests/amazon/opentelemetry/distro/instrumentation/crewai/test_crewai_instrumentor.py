@@ -1739,13 +1739,24 @@ class TestCrewAIInstrumentor(TestCase):
             invocations.append(value)
             raise ValueError(f"Tool failed: {value}")
 
-        for use_async in (False, True):  # akickoff goes through ToolUsage._ause, a separate retry loop
-            with self.subTest(use_async=use_async):
+        # A function calling LLM from CrewAI's OPENAI_BIGGER_MODELS lowers ToolUsage._max_parsing_attempts from 3 to 2,
+        # so the second attempt's error must end the span instead of waiting for a retry.
+        cases = [
+            {"use_async": False, "function_calling_model": None, "attempts": 3},
+            {"use_async": True, "function_calling_model": None, "attempts": 3},  # ToolUsage._ause retries separately
+            {"use_async": False, "function_calling_model": "gpt-4o", "attempts": 2},
+        ]
+        for case in cases:
+            with self.subTest(**case):
                 self.span_exporter.clear()
                 invocations.clear()
-                self._kickoff_text_tool_crew(bad_tool, use_async)
+                function_calling_llm = (
+                    LLM(model=case["function_calling_model"]) if case["function_calling_model"] else None
+                )
+                self._kickoff_text_tool_crew(bad_tool, case["use_async"], function_calling_llm)
 
-                self.assertEqual(len(invocations), 6, "CrewAI did not retry the failed tool call")  # 3 attempts x 2
+                # each attempt invokes the tool twice (with filtered, then unfiltered arguments)
+                self.assertEqual(len(invocations), case["attempts"] * 2, "CrewAI did not retry the failed tool call")
                 (tool_span,) = self._spans("execute_tool bad_tool")
                 self.assertEqual(tool_span.status.status_code, StatusCode.ERROR)
                 self.assertEqual(tool_span.status.description, "Tool failed: x")
@@ -1806,11 +1817,20 @@ class TestCrewAIInstrumentor(TestCase):
         self.assertEqual(len(self._spans("execute_tool t")), 2)
         self._assert_spans_all_ended()
 
-    def _kickoff_text_tool_crew(self, crew_tool: Any, use_async: bool = False) -> None:
+    def _kickoff_text_tool_crew(
+        self, crew_tool: Any, use_async: bool = False, function_calling_llm: Optional[Any] = None
+    ) -> None:
         # one ReAct (text) tool call to crew_tool with {"value": "x"}, then a final answer
         llm = LLM(model="openai/gpt-4", is_litellm=True)
         llm.supports_function_calling = lambda: False
-        agent = Agent(role="TextToolErr", goal="Use the tool", backstory="Agent.", llm=llm, tools=[crew_tool])
+        agent = Agent(
+            role="TextToolErr",
+            goal="Use the tool",
+            backstory="Agent.",
+            llm=llm,
+            tools=[crew_tool],
+            function_calling_llm=function_calling_llm,
+        )
         task = Task(description="Use the tool.", expected_output="Result.", agent=agent)
         crew = Crew(name="TextToolErrCrew", agents=[agent], tasks=[task])
         action = f'Thought: I should use the tool.\nAction: {crew_tool.name}\nAction Input: {{"value": "x"}}'
