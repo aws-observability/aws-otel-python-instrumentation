@@ -11,43 +11,73 @@
 
 The span metrics instrumentor makes unsampled spans RECORD_ONLY, so they get the attribute too.
 
-Switches (environment variables, read once at start-up; a side that is off installs nothing at all):
+Switches, read once at start-up (a side that is off installs nothing at all). Each is the key under
+``instrumentation/development.python.cloudwatch.response_peer`` in the declarative configuration file
+(``OTEL_CONFIG_FILE``, see ``_declarative_config``); when the key is absent, the environment variable; when that is
+unset, the default:
 
-* ``CW_PLUGIN_RESPONSE_PEER_SEND`` (default ``false``): the server side. Off by default because the header tells
-  every caller, including external ones, the service's name; turn it on for internal services.
-* ``CW_PLUGIN_RESPONSE_PEER_READ`` (default ``true``): the client side.
+* ``send`` / ``CW_PLUGIN_RESPONSE_PEER_SEND`` (default ``false``): the server side. Off by default because the
+  header tells every caller, including external ones, the service's name; turn it on for internal services.
+* ``read`` / ``CW_PLUGIN_RESPONSE_PEER_READ`` (default ``true``): the client side.
 
-These are the one place to change when the switches move to OpenTelemetry declarative configuration.
+A value is a boolean or the string ``true``/``false`` (case-insensitive); anything else logs a warning and the next
+source applies.
 """
 
 import os
-from typing import Optional
+from typing import Any, Optional
 
+from plugins.opentelemetry.cloudwatch import _declarative_config
 from plugins.opentelemetry.cloudwatch.response_peer import _common
 
 CW_PLUGIN_RESPONSE_PEER_SEND = "CW_PLUGIN_RESPONSE_PEER_SEND"
 CW_PLUGIN_RESPONSE_PEER_READ = "CW_PLUGIN_RESPONSE_PEER_READ"
-_SWITCH_DEFAULTS = {CW_PLUGIN_RESPONSE_PEER_SEND: False, CW_PLUGIN_RESPONSE_PEER_READ: True}
+CONFIG_SECTION = "response_peer"  # under instrumentation/development.python.cloudwatch
+# environment variable -> (YAML key, default)
+_SWITCHES = {CW_PLUGIN_RESPONSE_PEER_SEND: ("send", False), CW_PLUGIN_RESPONSE_PEER_READ: ("read", True)}
+
+
+def _as_bool(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    return None
 
 
 def _switch(name: str) -> bool:
-    """``true``/``false`` (case-insensitive); unset or anything else means the default, with a warning if invalid."""
-    default = _SWITCH_DEFAULTS[name]
-    raw = os.environ.get(name, "").strip().lower()
-    if raw in ("true", "false"):
-        return raw == "true"
-    if raw:
-        _common.LOGGER.warning("CW-PLUGIN: invalid %s=%r; using %s", name, os.environ.get(name), str(default).lower())
+    """The YAML key, else the environment variable, else the default; an invalid value warns and is skipped."""
+    key, default = _SWITCHES[name]
+    configured = _declarative_config.cloudwatch_setting((CONFIG_SECTION, key))
+    if configured is not None:
+        parsed = _as_bool(configured)
+        if parsed is not None:
+            return parsed
+        _common.LOGGER.warning(
+            "CW-PLUGIN: invalid %s.%s.%s=%r in %s; using %s or the default",
+            _declarative_config.SECTION_NAME,
+            CONFIG_SECTION,
+            key,
+            configured,
+            _declarative_config.OTEL_CONFIG_FILE,
+            name,
+        )
+    raw = os.environ.get(name, "")
+    parsed = _as_bool(raw)
+    if parsed is not None:
+        return parsed
+    if raw.strip():
+        _common.LOGGER.warning("CW-PLUGIN: invalid %s=%r; using %s", name, raw, str(default).lower())
     return default
 
 
 def send_enabled() -> bool:
-    """The server side: ``CW_PLUGIN_RESPONSE_PEER_SEND`` (default false)."""
+    """The server side: ``send``, else ``CW_PLUGIN_RESPONSE_PEER_SEND`` (default false)."""
     return _switch(CW_PLUGIN_RESPONSE_PEER_SEND)
 
 
 def read_enabled() -> bool:
-    """The client side: ``CW_PLUGIN_RESPONSE_PEER_READ`` (default true)."""
+    """The client side: ``read``, else ``CW_PLUGIN_RESPONSE_PEER_READ`` (default true)."""
     return _switch(CW_PLUGIN_RESPONSE_PEER_READ)
 
 
