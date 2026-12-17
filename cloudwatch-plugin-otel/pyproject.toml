@@ -38,6 +38,9 @@ test = []
 
 [project.entry-points.opentelemetry_instrumentor]
 span_metrics = "plugins.opentelemetry.cloudwatch.span_metrics.instrumentor:SpanMetricsInstrumentor"
+# A no-op: with OTEL_CONFIG_FILE, opentelemetry-configuration loads one instrumentor per key under
+# instrumentation/development.python and warns "Plugin 'cloudwatch' not found" for our settings section without it.
+cloudwatch = "plugins.opentelemetry.cloudwatch._declarative_config:CloudWatchConfigInstrumentor"
 
 # The OTel loader calls these hooks without error handling, so an import error here would stop all
 # auto-instrumentation. They point at a tiny top-level module that can't fail to import, rather than at
