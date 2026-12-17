@@ -6,6 +6,7 @@ import hashlib
 import re
 import sys
 import unicodedata
+import weakref
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
@@ -474,8 +475,13 @@ class OpenTelemetryEventHandler:
 
     def _on_tool_start(self, source: "ToolUsage", event: "ToolUsageStartedEvent") -> None:
         # a retry of a failed tool call continues the span started by the first attempt
-        if retried_started_event_id := self._retrying_tool_usage_id_to_started_event_id.pop(id(source)):
-            if retried_entry := self._event_id_to_span.pop(retried_started_event_id):
+        # pending is the tuple _on_tool_error stored: (weakref to the ToolUsage, started event ID, next run_attempts)
+        pending = self._retrying_tool_usage_id_to_started_event_id.pop(id(source))
+        # pending[0]() dereferences the weakref: it returns the ToolUsage that failed, or None if it was freed. A new
+        # ToolUsage can reuse a freed one's id(), so `is source` checks it is the same object, not just the same id().
+        # pending[2] is the failed attempt's run_attempts + 1, the run_attempts of its retry's started event.
+        if pending and pending[0]() is source and pending[2] == event.run_attempts:
+            if retried_entry := self._event_id_to_span.pop(pending[1]):
                 self._event_id_to_span.put(event.event_id, retried_entry)
                 return
 
@@ -527,7 +533,9 @@ class OpenTelemetryEventHandler:
     def _on_tool_error(self, source: "ToolUsage", event: "ToolUsageErrorEvent") -> None:
         if self._tool_usage_will_retry(source, event) and self._event_id_to_span.get(event.started_event_id):
             # keep the span open so it covers every attempt; the last attempt's finished or error event ends it
-            self._retrying_tool_usage_id_to_started_event_id.put(id(source), event.started_event_id)
+            self._retrying_tool_usage_id_to_started_event_id.put(
+                id(source), (weakref.ref(source), event.started_event_id, event.run_attempts + 1)
+            )
             return
         self._end_span(event.started_event_id, error=event.error)
 
@@ -827,7 +835,7 @@ class OpenTelemetryEventHandler:
             lambda _, event_id: event_id in removed_event_ids
         )
         self._retrying_tool_usage_id_to_started_event_id.pop_items_if_matches(
-            lambda _, event_id: event_id in removed_event_ids
+            lambda _, pending: pending[1] in removed_event_ids
         )
         for _, entry in reversed(removed_span_entries):
             if entry.span.is_recording():
