@@ -6,7 +6,14 @@ import re
 import shutil
 import subprocess
 
-from conftest import AUTO_INSTRUMENTATION, TOOL_DIRECTORY, build_payload, supported_minors
+from conftest import (
+    AUTO_INSTRUMENTATION,
+    BUILD_SCRIPT,
+    TOOL_DIRECTORY,
+    build_payload,
+    supported_minors,
+    write_distribution,
+)
 
 
 def test_installs_the_shim_in_place_of_upstreams_sitecustomize(payload):
@@ -79,3 +86,39 @@ def test_installed_bootstrap_names_its_upstream_commit_and_patches(payload):
     assert upstream["UPSTREAM_PATH"] in header
     for patch_file in sorted((TOOL_DIRECTORY / "patches").glob("*.patch")):
         assert f"#   {patch_file.name}\n" in header, patch_file.name
+
+
+def test_installs_the_hooks_with_the_payloads_distro_version(payload):
+    hooks = (payload / "_adot_hooks.py").read_text()
+    source = (TOOL_DIRECTORY / "adot_hooks.py").read_text()
+    assert hooks == source.replace('SDK_VERSION = "unknown"  # sdk-version', 'SDK_VERSION = "0.23.0"  # sdk-version')
+
+
+def test_refuses_a_payload_without_exactly_one_distro(payload):
+    shutil.rmtree(payload / "aws_opentelemetry_distro-0.23.0.dist-info")
+    result = subprocess.run(
+        ["bash", str(TOOL_DIRECTORY / "build.sh"), str(payload)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode != 0
+    assert "expected exactly one aws_opentelemetry_distro .dist-info, found 0" in result.stderr
+
+
+# protobuf is shared with the application (private_copies.py), so the dependency-conflict check gets the oldest version
+# our SDK runs on: an application with an older one is skipped with its reason instead of failing initialization.
+def test_lists_the_oldest_protobuf_our_sdk_runs_on_when_the_payload_has_protobuf(tmp_path):
+    root = tmp_path / "payload"
+    (root / AUTO_INSTRUMENTATION).mkdir(parents=True)
+    write_distribution(root, "opentelemetry_api-1.45.2", "opentelemetry-api", "1.45.2", {"opentelemetry/api.py": ""})
+    write_distribution(root, "aws_opentelemetry_distro-0.23.0", "aws-opentelemetry-distro", "0.23.0")
+    write_distribution(root, "protobuf-6.33.5", "protobuf", "6.33.5", {"google/protobuf/__init__.py": ""})
+    result = subprocess.run(["bash", str(BUILD_SCRIPT), str(root)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    for minor in supported_minors():
+        lines = (root / ("cp3" + minor) / "all-dependencies.txt").read_text().splitlines()
+        requirements = [line for line in lines if line and not line.startswith("#")]
+        assert requirements == [
+            "aws-opentelemetry-distro==0.23.0",
+            "opentelemetry-api==1.45.2",
+            "protobuf>=4.21",
+            'protobuf>=5; python_version >= "3.14"',
+        ]
