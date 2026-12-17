@@ -10,7 +10,7 @@ from plugins.opentelemetry.cloudwatch import _auto_instrumentation, response_pee
 from plugins.opentelemetry.cloudwatch.response_peer import _common, clients
 from plugins.opentelemetry.cloudwatch.response_peer.clients import _metrics
 from plugins.opentelemetry.cloudwatch.span_metrics.instrumentor import SpanMetricsInstrumentor
-from rp_helpers import OWN_NAME, PEER, AllSpans, Otel, PeerServer
+from rp_helpers import OWN_NAME, PEER, AllSpans, Otel, PeerServer, restrict_loader
 
 from opentelemetry import metrics
 from opentelemetry.instrumentation.auto_instrumentation import _load
@@ -232,24 +232,9 @@ def test_pre_instrument_runs_the_step_with_genai_disabled(monkeypatch):
 # The real loader --------------------------------------------------------------------------------------------------
 
 
-def _restrict_loader(monkeypatch, instrumentors):
-    """``_load_instrumentors`` sees only our pre hook and the real ``instrumentors`` entry points, in that order."""
-    real = _load.entry_points
-    found = {ep.name: ep for ep in real(group="opentelemetry_instrumentor") if ep.name in instrumentors}
-    groups = {
-        "opentelemetry_pre_instrument": [
-            ep for ep in real(group="opentelemetry_pre_instrument") if ep.value.startswith("cloudwatch_plugin")
-        ],
-        "opentelemetry_instrumentor": [found[name] for name in instrumentors],
-    }
-    assert len(groups["opentelemetry_pre_instrument"]) == 1
-    monkeypatch.setattr(_load, "entry_points", lambda **params: groups.get(params.get("group"), []))
-    monkeypatch.setenv("CW_PLUGIN_GENAI_ENABLED", "false")  # only the response peer pre step
-
-
 @pytest.fixture
 def loader_with_requests_only(monkeypatch):
-    _restrict_loader(monkeypatch, ["requests"])
+    restrict_loader(monkeypatch, ["requests"])
 
 
 def test_real_loader_instruments_requests_once_with_the_hook_and_no_warning(loader_with_requests_only, caplog):
@@ -276,7 +261,7 @@ def test_real_loader_instruments_requests_once_with_the_hook_and_no_warning(load
 def test_real_loader_unsampled_client_spans_record_the_peer_whatever_the_entry_point_order(monkeypatch, order):
     """An SDK Tracer copies the sampler when it is created. The step instruments requests before the loader reaches
     the span metrics entry point, so it has to install span metrics (and its RECORD_ONLY sampler) first."""
-    _restrict_loader(monkeypatch, order)
+    restrict_loader(monkeypatch, order)
     reset_trace_globals()
     reset_metrics_globals()
     reader = InMemoryMetricReader()

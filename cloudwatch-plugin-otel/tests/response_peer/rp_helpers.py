@@ -15,6 +15,7 @@ from plugins.opentelemetry.cloudwatch.span_metrics.instrumentor import SpanMetri
 
 from opentelemetry import metrics, trace
 from opentelemetry.instrumentation._semconv import _OpenTelemetrySemanticConventionStability
+from opentelemetry.instrumentation.auto_instrumentation import _load
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.resources import Resource
@@ -240,3 +241,18 @@ async def asgi_get(app, path: str):
 def values(headers, name: str = HEADER) -> list:
     """Every value of header ``name`` in a list of pairs."""
     return [value for key, value in headers if key.lower() == name]
+
+
+def restrict_loader(monkeypatch, instrumentors) -> None:
+    """``_load_instrumentors`` sees only our pre hook and the real ``instrumentors`` entry points, in that order."""
+    real = _load.entry_points
+    found = {ep.name: ep for ep in real(group="opentelemetry_instrumentor") if ep.name in instrumentors}
+    groups = {
+        "opentelemetry_pre_instrument": [
+            ep for ep in real(group="opentelemetry_pre_instrument") if ep.value.startswith("cloudwatch_plugin")
+        ],
+        "opentelemetry_instrumentor": [found[name] for name in instrumentors],
+    }
+    assert len(groups["opentelemetry_pre_instrument"]) == 1
+    monkeypatch.setattr(_load, "entry_points", lambda **params: groups.get(params.get("group"), []))
+    monkeypatch.setenv("CW_PLUGIN_GENAI_ENABLED", "false")  # only the response peer pre step
