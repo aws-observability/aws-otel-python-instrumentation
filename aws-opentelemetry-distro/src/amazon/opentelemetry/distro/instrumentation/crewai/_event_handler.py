@@ -531,8 +531,12 @@ class OpenTelemetryEventHandler:
         self._end_span(event.started_event_id, attrs)
 
     def _on_tool_error(self, source: "ToolUsage", event: "ToolUsageErrorEvent") -> None:
-        if self._tool_usage_will_retry(source, event) and self._event_id_to_span.get(event.started_event_id):
+        entry = self._event_id_to_span.get(event.started_event_id)
+        if entry and self._tool_usage_will_retry(source, event):
             # keep the span open so it covers every attempt; the last attempt's finished or error event ends it
+            # record this attempt's error on the span, so a retry that succeeds still shows the failure
+            if isinstance(event.error, BaseException):
+                entry.span.record_exception(event.error)
             self._retrying_tool_usage_id_to_started_event_id.put(
                 id(source), (weakref.ref(source), event.started_event_id, event.run_attempts + 1)
             )
