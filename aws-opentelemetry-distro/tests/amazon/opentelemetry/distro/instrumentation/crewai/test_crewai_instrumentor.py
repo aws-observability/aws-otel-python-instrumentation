@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from copy import deepcopy
+from types import SimpleNamespace
 from typing import Annotated, Any, Callable, Dict, Literal, Optional, Sequence, Union
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -1772,6 +1773,37 @@ class TestCrewAIInstrumentor(TestCase):
         self.assertEqual(tool_span.status.status_code, StatusCode.OK)
         self.assertNotIn(ERROR_TYPE, tool_span.attributes)
         self.assertIn("ok:x", tool_span.attributes[GEN_AI_TOOL_CALL_RESULT])
+        self._assert_spans_all_ended()
+
+    def test_tool_retry_is_not_continued_by_a_new_tool_usage_reusing_id(self):
+        # A pending retry is keyed by id() of the ToolUsage that failed. If that ToolUsage is freed without retrying,
+        # a new ToolUsage can get the same id(); its call must get its own span, not continue the failed call's span.
+        from crewai.tools.tool_usage import ToolUsage
+
+        handler = self.instrumentor._handler
+        failed_usage, new_usage = MagicMock(spec=ToolUsage), MagicMock(spec=ToolUsage)
+        failed_usage._max_parsing_attempts = new_usage._max_parsing_attempts = 3
+
+        def tool_event(event_id: str, **kwargs: Any) -> Any:
+            return SimpleNamespace(event_id=event_id, tool_name="t", tool_args={"value": "x"}, **kwargs)
+
+        handler._on_tool_start(failed_usage, tool_event("start-1", run_attempts=1))
+        handler._on_tool_error(
+            failed_usage, tool_event("error-1", run_attempts=1, started_event_id="start-1", error=ValueError("boom"))
+        )
+        # what a new ToolUsage at the failed one's address would find: the failed call's pending retry
+        pending_retries = handler._retrying_tool_usage_id_to_started_event_id
+        pending_retries.put(id(new_usage), pending_retries.pop(id(failed_usage)))
+        # run_attempts matches the pending retry's, so only the identity check tells the two ToolUsages apart
+        handler._on_tool_start(new_usage, tool_event("start-2", run_attempts=2))
+        handler._on_tool_finished(new_usage, tool_event("finish-2", started_event_id="start-2", output="ok"))
+
+        (new_span,) = self._spans("execute_tool t")
+        self.assertEqual(new_span.status.status_code, StatusCode.OK)
+        self.assertEqual(new_span.attributes[GEN_AI_TOOL_CALL_RESULT], "ok")
+        # the failed call's span is still open; end it as the crew's end would
+        handler._end_spans_for_root_event("start-1")
+        self.assertEqual(len(self._spans("execute_tool t")), 2)
         self._assert_spans_all_ended()
 
     def _kickoff_text_tool_crew(self, crew_tool: Any, use_async: bool = False) -> None:
