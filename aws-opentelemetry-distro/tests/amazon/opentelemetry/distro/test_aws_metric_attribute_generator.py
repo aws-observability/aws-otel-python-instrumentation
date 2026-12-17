@@ -67,6 +67,7 @@ from opentelemetry.semconv._incubating.attributes.aws_attributes import (
     AWS_STEP_FUNCTIONS_STATE_MACHINE_ARN,
 )
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_MODEL
+from opentelemetry.semconv._incubating.attributes.service_attributes import SERVICE_PEER_NAME
 from opentelemetry.semconv.trace import MessagingOperationValues, SpanAttributes
 from opentelemetry.trace import SpanContext, SpanKind
 from opentelemetry.util.types import Attributes
@@ -871,6 +872,11 @@ class TestAwsMetricAttributeGenerator(TestUtil):
         self._validate_expected_remote_attributes("Peer service", _UNKNOWN_REMOTE_OPERATION)
         keys, values = self._mock_attribute([SpanAttributes.PEER_SERVICE], [None], keys, values)
 
+        # Validate behaviour of Service peer name attribute, then remove it.
+        keys, values = self._mock_attribute([SERVICE_PEER_NAME], ["Service peer name"], keys, values)
+        self._validate_expected_remote_attributes("Service peer name", _UNKNOWN_REMOTE_OPERATION)
+        keys, values = self._mock_attribute([SERVICE_PEER_NAME], [None], keys, values)
+
         # Once we have removed all usable metrics, we only have "unknown" attributes, which are unused.
         self._validate_expected_remote_attributes(_UNKNOWN_REMOTE_SERVICE, _UNKNOWN_REMOTE_OPERATION)
 
@@ -974,6 +980,38 @@ class TestAwsMetricAttributeGenerator(TestUtil):
         self._validate_peer_service_does_override(SpanAttributes.NET_SOCK_PEER_ADDR)
         # Actually testing that peer service overrides "UnknownRemoteService".
         self._validate_peer_service_does_override("unknown.service.key")
+
+    def test_service_peer_name_does_override_other_remote_services(self):
+        self._validate_service_peer_name_does_override(SpanAttributes.RPC_SERVICE)
+        self._validate_service_peer_name_does_override(SpanAttributes.DB_SYSTEM)
+        self._validate_service_peer_name_does_override(SpanAttributes.FAAS_INVOKED_PROVIDER)
+        self._validate_service_peer_name_does_override(SpanAttributes.MESSAGING_SYSTEM)
+        self._validate_service_peer_name_does_override(SpanAttributes.GRAPHQL_OPERATION_TYPE)
+        self._validate_service_peer_name_does_override(SpanAttributes.NET_PEER_NAME)
+        self._validate_service_peer_name_does_override(SpanAttributes.NET_SOCK_PEER_ADDR)
+        # Overrides the RemoteService derived from the URL (host:port) of a plain HTTP client span.
+        self._validate_service_peer_name_does_override(SpanAttributes.HTTP_URL)
+        # Actually testing that service peer name overrides "UnknownRemoteService".
+        self._validate_service_peer_name_does_override("unknown.service.key")
+
+    def test_service_peer_name_does_override_peer_service(self):
+        self._mock_attribute([SpanAttributes.PEER_SERVICE, SERVICE_PEER_NAME], ["PeerService", "ServicePeerName"])
+        self.span_mock.kind = SpanKind.CLIENT
+        actual_attributes: Attributes = _GENERATOR.generate_metric_attributes_dict_from_span(
+            self.span_mock, self.resource
+        ).get(DEPENDENCY_METRIC)
+        self.assertEqual(actual_attributes.get(AWS_REMOTE_SERVICE), "ServicePeerName")
+
+    def test_service_peer_name_does_not_override_aws_remote_service(self):
+        self._mock_attribute(
+            [AWS_REMOTE_SERVICE, SERVICE_PEER_NAME, SpanAttributes.PEER_SERVICE],
+            ["TestString", "ServicePeerName", "PeerService"],
+        )
+        self.span_mock.kind = SpanKind.CLIENT
+        actual_attributes: Attributes = _GENERATOR.generate_metric_attributes_dict_from_span(
+            self.span_mock, self.resource
+        ).get(DEPENDENCY_METRIC)
+        self.assertEqual(actual_attributes.get(AWS_REMOTE_SERVICE), "TestString")
 
     def test_peer_service_does_not_override_aws_remote_service(self):
         self._mock_attribute([AWS_REMOTE_SERVICE, SpanAttributes.PEER_SERVICE], ["TestString", "PeerService"])
@@ -1167,6 +1205,17 @@ class TestAwsMetricAttributeGenerator(TestUtil):
 
     def _update_resource_with_service_name(self) -> None:
         self.resource: Resource = Resource(attributes={SERVICE_NAME: _SERVICE_NAME_VALUE})
+
+    def _validate_service_peer_name_does_override(self, remote_service_key: str) -> None:
+        self._mock_attribute([remote_service_key, SERVICE_PEER_NAME], ["http://TestString:8080", "ServicePeerName"])
+        self.span_mock.kind = SpanKind.CLIENT
+
+        actual_attributes: Attributes = _GENERATOR.generate_metric_attributes_dict_from_span(
+            self.span_mock, self.resource
+        ).get(DEPENDENCY_METRIC)
+        self.assertEqual(actual_attributes.get(AWS_REMOTE_SERVICE), "ServicePeerName")
+
+        self._mock_attribute([remote_service_key, SERVICE_PEER_NAME], [None, None])
 
     def _validate_peer_service_does_override(self, remote_service_key: str) -> None:
         self._mock_attribute([remote_service_key, SpanAttributes.PEER_SERVICE], ["TestString", "PeerService"])

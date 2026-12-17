@@ -86,6 +86,7 @@ from opentelemetry.semconv._incubating.attributes.aws_attributes import (
     AWS_STEP_FUNCTIONS_STATE_MACHINE_ARN,
 )
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_MODEL
+from opentelemetry.semconv._incubating.attributes.service_attributes import SERVICE_PEER_NAME
 from opentelemetry.semconv.trace import SpanAttributes
 
 # Pertinent OTEL attribute keys
@@ -107,6 +108,7 @@ _NET_PEER_PORT: str = SpanAttributes.NET_PEER_PORT
 _NET_SOCK_PEER_ADDR: str = SpanAttributes.NET_SOCK_PEER_ADDR
 _NET_SOCK_PEER_PORT: str = SpanAttributes.NET_SOCK_PEER_PORT
 _PEER_SERVICE: str = SpanAttributes.PEER_SERVICE
+_SERVICE_PEER_NAME: str = SERVICE_PEER_NAME
 _RPC_METHOD: str = SpanAttributes.RPC_METHOD
 _RPC_SERVICE: str = SpanAttributes.RPC_SERVICE
 _SERVER_ADDRESS: str = SpanAttributes.SERVER_ADDRESS
@@ -265,8 +267,11 @@ def _set_remote_service_and_operation(
 
     The first priority is the AWS Remote attributes, which are generated from manually instrumented span attributes, and
      are clear indications of customer intent. If AWS Remote attributes are not present, the next highest priority span
-     attribute is Peer Service, which is also a reliable indicator of customer intent. If this is set, it will override
-     AWS_REMOTE_SERVICE identified from any other span attribute, other than AWS Remote attributes.
+     attribute is Service Peer Name (`service.peer.name`), then Peer Service (`peer.service`). `service.peer.name`
+     replaces the deprecated `peer.service` in the semantic conventions and SHOULD equal the remote service's own
+     `service.name` (for example when the callee reports its name in the response), so it is preferred when both are
+     set. Either one overrides AWS_REMOTE_SERVICE identified from any other span attribute, other than AWS Remote
+     attributes.
 
     After this, we look for the following low-cardinality span attributes that can be used to determine the remote
     metric attributes:
@@ -321,9 +326,12 @@ def _set_remote_service_and_operation(
             remote_service = presigned_attribution.get_remote_service()
             remote_operation = presigned_attribution.get_remote_operation()
 
-    # Peer service takes priority as RemoteService over everything but AWS Remote.
-    if is_key_present(span, _PEER_SERVICE) and not is_key_present(span, AWS_REMOTE_SERVICE):
-        remote_service = _get_remote_service(span, _PEER_SERVICE)
+    # Service peer name, then peer service, take priority as RemoteService over everything but AWS Remote.
+    if not is_key_present(span, AWS_REMOTE_SERVICE):
+        if is_key_present(span, _SERVICE_PEER_NAME):
+            remote_service = _get_remote_service(span, _SERVICE_PEER_NAME)
+        elif is_key_present(span, _PEER_SERVICE):
+            remote_service = _get_remote_service(span, _PEER_SERVICE)
 
     # Try to derive RemoteService and RemoteOperation from the other related attributes.
     if remote_service == UNKNOWN_REMOTE_SERVICE:
