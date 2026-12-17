@@ -54,8 +54,15 @@ metrics are recorded.
 ## Response peer
 
 Each service tells its callers its own name, so client metrics name the service called (a service graph from
-metrics alone, no traces needed). Always on under auto-instrumentation (`opentelemetry-instrument`); there is
-no setting yet.
+metrics alone, no traces needed). It applies under auto-instrumentation (`opentelemetry-instrument`).
+
+| Environment variable | Default | Controls |
+|---|---|---|
+| `CW_PLUGIN_RESPONSE_PEER_SEND` | `false` | The server side: return this service's name to callers. Turn it on for internal services; keep it off for services reachable from outside, because the header reaches every caller. |
+| `CW_PLUGIN_RESPONSE_PEER_READ` | `true` | The client side: record the name the called service returned. |
+
+A side that is off installs nothing. A caller only learns a callee's name when the callee has
+`CW_PLUGIN_RESPONSE_PEER_SEND=true`.
 
 - **Server:** every response carries `x-otel-service-name: <service.name>` (gRPC: the same key in the initial
   metadata), also for URLs excluded from tracing and for error responses. The name is the SDK resource's

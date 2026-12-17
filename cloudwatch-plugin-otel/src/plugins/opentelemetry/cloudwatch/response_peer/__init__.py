@@ -11,7 +11,13 @@
 
 The span metrics instrumentor makes unsampled spans RECORD_ONLY, so they get the attribute too.
 
-Always on while the plugin is installed: ``enabled()`` is the one place to add a switch later.
+Switches (environment variables, read once at start-up; a side that is off installs nothing at all):
+
+* ``CW_PLUGIN_RESPONSE_PEER_SEND`` (default ``false``): the server side. Off by default because the header tells
+  every caller, including external ones, the service's name; turn it on for internal services.
+* ``CW_PLUGIN_RESPONSE_PEER_READ`` (default ``true``): the client side.
+
+These are the one place to change when the switches move to OpenTelemetry declarative configuration.
 """
 
 import os
@@ -19,10 +25,37 @@ from typing import Optional
 
 from plugins.opentelemetry.cloudwatch.response_peer import _common
 
+CW_PLUGIN_RESPONSE_PEER_SEND = "CW_PLUGIN_RESPONSE_PEER_SEND"
+CW_PLUGIN_RESPONSE_PEER_READ = "CW_PLUGIN_RESPONSE_PEER_READ"
+_SWITCH_DEFAULTS = {CW_PLUGIN_RESPONSE_PEER_SEND: False, CW_PLUGIN_RESPONSE_PEER_READ: True}
+
+
+def _switch(name: str) -> bool:
+    """``true``/``false`` (case-insensitive); unset or anything else means the default, with a warning if invalid."""
+    default = _SWITCH_DEFAULTS[name]
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("true", "false"):
+        return raw == "true"
+    if raw:
+        _common.LOGGER.warning("CW-PLUGIN: invalid %s=%r; using %s", name, os.environ.get(name), str(default).lower())
+    return default
+
+
+def send_enabled() -> bool:
+    """The server side: ``CW_PLUGIN_RESPONSE_PEER_SEND`` (default false)."""
+    return _switch(CW_PLUGIN_RESPONSE_PEER_SEND)
+
+
+def read_enabled() -> bool:
+    """The client side: ``CW_PLUGIN_RESPONSE_PEER_READ`` (default true)."""
+    return _switch(CW_PLUGIN_RESPONSE_PEER_READ)
+
 
 def enabled() -> bool:
-    """False with ``OTEL_SDK_DISABLED=true`` (no SDK, so no service name); the feature has no switch of its own."""
-    return os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() != "true"
+    """False with ``OTEL_SDK_DISABLED=true`` (no SDK, so no service name) or when both sides are switched off."""
+    if os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true":
+        return False
+    return send_enabled() or read_enabled()
 
 
 def install() -> str:
@@ -31,7 +64,10 @@ def install() -> str:
     from plugins.opentelemetry.cloudwatch.response_peer import clients, server
 
     parts = []
-    for side, module in (("server", server), ("clients", clients)):
+    for side, module, on in (("server", server, send_enabled()), ("clients", clients, read_enabled())):
+        if not on:
+            parts.append(f"{side}=off")
+            continue
         try:
             parts.append(f"{side}={','.join(module.install()) or 'none'}")
         except Exception:  # pylint: disable=broad-exception-caught
