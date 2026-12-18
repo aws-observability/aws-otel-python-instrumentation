@@ -12,6 +12,7 @@ from conftest import (
     STATE_SCRIPT,
     TOOL_DIRECTORY,
     operator_pythonpath,
+    python_image,
     run_in_container,
     run_python,
 )
@@ -103,7 +104,7 @@ def test_old_interpreters_start_without_the_payload(payload, tmp_path, version):
         "print(repr(os.environ.get('PYTHONPATH')))"
     )
     result = run_in_container(
-        f"python:{version}-slim",
+        python_image(version),
         ["python", "-c", script],
         env={"PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"},
         copy_in=[(payload, mount), (app, "/app")],

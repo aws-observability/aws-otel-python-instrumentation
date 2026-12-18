@@ -27,10 +27,12 @@ from conftest import (
     failing_instrumentor_site,
     operator_environment,
     operator_pythonpath,
+    python_image,
     python_without_packages,
     read_records,
     run_in_container,
     run_python,
+    subprocess_environment,
     write_distribution,
 )
 
@@ -207,12 +209,9 @@ def test_short_file_is_only_appended_to(payload):
 
 # Workers of a pre-fork server, or several helpers, start at the same moment; rewriting the file lost all but one line.
 def test_processes_starting_together_lose_no_line(payload):
-    environment = {
-        "PATH": os.environ.get("PATH", ""),
-        "PYTHONPATH": operator_pythonpath(payload),
-        "PYTHONDONTWRITEBYTECODE": "1",
-        CONTAINER: "k8s.container.name=app",
-    }
+    environment = subprocess_environment(
+        PYTHONPATH=operator_pythonpath(payload), PYTHONDONTWRITEBYTECODE="1", **{CONTAINER: "k8s.container.name=app"}
+    )
     # Started together and only then waited for, so a with block per process would serialize them.
     processes = [
         subprocess.Popen(  # pylint: disable=consider-using-with
@@ -299,7 +298,7 @@ def test_old_interpreters_write_the_skip_record(payload, version):
     mount = "/otel-auto-instrumentation-python"
     pythonpath = f"{mount}/{AUTO_INSTRUMENTATION.as_posix()}:{mount}"
     result = run_in_container(
-        f"python:{version}-slim",
+        python_image(version),
         ["python", "-c", "import os; print(os.environ.get('OTEL_PYTHON_DISTRO'))"],
         env={
             "PYTHONPATH": pythonpath,
@@ -424,12 +423,16 @@ def test_inject_keeps_the_operator_variables(payload):
 
 
 def _run_application(
-    payload, receiver, tmp_path, fail, script=APPLICATION_STATE_SCRIPT, extra_env=None, site=None
+    payload, receiver, tmp_path, fail, script=APPLICATION_STATE_SCRIPT, extra_env=None, site=None, earlier_site=None
 ):  # pylint: disable=too-many-arguments
     # The failing instrumentor sits after the payload, where an application's site-packages are, so that its entry
-    # point loads last. ``site`` is that site-packages, prepared by the test.
+    # point loads last. ``site`` is that site-packages, prepared by the test. ``earlier_site`` holds instrumentations
+    # that must load before the failing one: entry points load in sys.path order, but in no defined order within one
+    # directory (os.listdir's, which differs between filesystems and so between CI runners).
     pythonpath = operator_pythonpath(payload)
     if fail:
+        if earlier_site:
+            pythonpath += os.pathsep + str(earlier_site)
         pythonpath += os.pathsep + str(site or failing_instrumentor_site(tmp_path))
     environment = operator_environment(receiver)
     environment["TEST_PAYLOAD"] = str(payload)
@@ -523,14 +526,14 @@ def _add_instrumentation(site, name, source):
 # six's while six stayed imported, so the application crashed on "import six.moves.urllib" after any failed
 # initialization, a configuration typo such as OTEL_BSP_MAX_QUEUE_SIZE=0 included.
 def test_failed_initialization_keeps_the_import_hooks_of_the_applications_libraries(real_payload, receiver, tmp_path):
-    site = failing_instrumentor_site(tmp_path)
+    site = tmp_path / "library-site-packages"
     subprocess.run(
         [sys.executable, "-m", "pip", "install", "--quiet", "--target", str(site), "six==1.17.0"],
         check=True, capture_output=True, text=True,
     )  # fmt: skip
-    _add_instrumentation(site, "aa_imports_six", "def loaded():\n    import six  # noqa: F401\n")
+    _add_instrumentation(site, "imports_six", "def loaded():\n    import six  # noqa: F401\n")
     script = APPLICATION_STATE_SCRIPT.replace('print("STATE "', 'import six.moves.urllib  # noqa: F401\nprint("STATE "')
-    state, stderr, _ = _run_application(real_payload, receiver, tmp_path, fail=True, script=script, site=site)
+    state, stderr, _ = _run_application(real_payload, receiver, tmp_path, fail=True, script=script, earlier_site=site)
     assert "reason=init_failed" in stderr
     assert "_SixMetaPathImporter" in state["meta_path"]
     assert "ServiceEventsMetaPathFinder" not in state["meta_path"]
@@ -556,9 +559,9 @@ sys.excepthook = application_library_excepthook
 
 
 def test_failed_initialization_keeps_what_the_applications_libraries_changed(real_payload, receiver, tmp_path):
-    site = failing_instrumentor_site(tmp_path)
+    site = tmp_path / "library-site-packages"
+    _add_instrumentation(site, "imports_a_library", "def loaded():\n    import application_library  # noqa: F401\n")
     (site / "application_library.py").write_text(APPLICATION_LIBRARY)
-    _add_instrumentation(site, "aa_imports_a_library", "def loaded():\n    import application_library  # noqa: F401\n")
     script = APPLICATION_STATE_SCRIPT.replace(
         'print("STATE "',
         'state_kept = [os.environ.get("APPLICATION_LIBRARY_CONFIGURED") == "1", '
@@ -567,7 +570,7 @@ def test_failed_initialization_keeps_what_the_applications_libraries_changed(rea
         'getattr(sys.excepthook, "__name__", "") == "application_library_excepthook"]\n'
         'print("STATE "',
     ).replace('"environ": dict(os.environ),', '"environ": dict(os.environ), "state_kept": state_kept,')
-    state, stderr, _ = _run_application(real_payload, receiver, tmp_path, fail=True, script=script, site=site)
+    state, stderr, _ = _run_application(real_payload, receiver, tmp_path, fail=True, script=script, earlier_site=site)
     assert "reason=init_failed" in stderr
     assert state["state_kept"] == [True, True, True, True]
     # Ours is still undone.
@@ -642,14 +645,14 @@ def test_every_variable_the_distro_sets_is_one_the_teardown_undoes():
 # protobuf object on Alpine did); the first such object ended the whole loop, so later objects were never shut down
 # and our threads kept running.
 def test_failed_initialization_is_undone_past_an_object_that_breaks_isinstance(real_payload, receiver, tmp_path):
-    site = failing_instrumentor_site(tmp_path)
+    site = tmp_path / "library-site-packages"
     _add_instrumentation(
         site,
-        "aa_odd_object",
+        "odd_object",
         "class Odd:\n    @property\n    def __class__(self):\n        raise RuntimeError('no class')\n\n"
         "ODD = []\n\ndef loaded():\n    ODD.append(Odd())\n",
     )
-    state, stderr, _ = _run_application(real_payload, receiver, tmp_path, fail=True, site=site)
+    state, stderr, _ = _run_application(real_payload, receiver, tmp_path, fail=True, earlier_site=site)
     assert "reason=init_failed" in stderr
     assert state["threads"] == ["MainThread"]
     assert not state["urllib_patched"]
