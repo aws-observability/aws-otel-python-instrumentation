@@ -11,6 +11,8 @@ For any change that affects end users of this package, please add an entry under
 If your change does not need a CHANGELOG entry, add the "skip changelog" label to your PR.
 
 ## Unreleased
+- Add Python 3.15 support and list `python3.15` in the Lambda layer compatible runtimes
+  ([#1006](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1006))
 - fix(crewai): record `gen_ai.tool.definitions` on chat spans from the tools CrewAI sends, not the serialized copy in
   `LLMCallStartedEvent.tools`.
   ([#996](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/996))
