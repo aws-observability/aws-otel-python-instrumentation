@@ -6,6 +6,7 @@ import hashlib
 import re
 import sys
 import unicodedata
+import weakref
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
@@ -188,6 +189,8 @@ class OpenTelemetryEventHandler:
         self._event_id_to_span = DictWithLock()
         # maps each task or agent ID to the started event ID of its unfinished LLM call
         self._task_or_agent_id_to_started_llm_event_id = DictWithLock()
+        # maps id() of a ToolUsage that will retry a failed tool call to the started event ID of that call's span
+        self._retrying_tool_usage_id_to_started_event_id = DictWithLock()
         self._event_type_handlers: Dict[type, Any] = {
             CrewKickoffStartedEvent: self._on_crew_start,
             CrewKickoffCompletedEvent: self._on_crew_completed,
@@ -471,6 +474,17 @@ class OpenTelemetryEventHandler:
         )
 
     def _on_tool_start(self, source: "ToolUsage", event: "ToolUsageStartedEvent") -> None:
+        # a retry of a failed tool call continues the span started by the first attempt
+        # pending is the tuple _on_tool_error stored: (weakref to the ToolUsage, started event ID, next run_attempts)
+        pending = self._retrying_tool_usage_id_to_started_event_id.pop(id(source))
+        # pending[0]() dereferences the weakref: it returns the ToolUsage that failed, or None if it was freed. A new
+        # ToolUsage can reuse a freed one's id(), so `is source` checks it is the same object, not just the same id().
+        # pending[2] is the failed attempt's run_attempts + 1, the run_attempts of its retry's started event.
+        if pending and pending[0]() is source and pending[2] == event.run_attempts:
+            if retried_entry := self._event_id_to_span.pop(pending[1]):
+                self._event_id_to_span.put(event.event_id, retried_entry)
+                return
+
         tool_name = event.tool_name
         span_name = (
             f"{GenAiOperationNameValues.EXECUTE_TOOL.value} {tool_name}"
@@ -516,10 +530,33 @@ class OpenTelemetryEventHandler:
             attrs[GEN_AI_TOOL_CALL_RESULT] = to_tool_attribute_value(output)
         self._end_span(event.started_event_id, attrs)
 
-    def _on_tool_error(
-        self, source: "ToolUsage", event: "ToolUsageErrorEvent"
-    ) -> None:  # pylint: disable=unused-argument
+    def _on_tool_error(self, source: "ToolUsage", event: "ToolUsageErrorEvent") -> None:
+        entry = self._event_id_to_span.get(event.started_event_id)
+        if entry and self._tool_usage_will_retry(source, event):
+            # keep the span open so it covers every attempt. The retry's finished or error event ends it, or if the
+            # retry never starts (no started event follows), the span ends when its crew or agent ends.
+            # record this attempt's error on the span, so a retry that succeeds still shows the failure
+            if isinstance(event.error, BaseException):
+                entry.span.record_exception(event.error)
+            self._retrying_tool_usage_id_to_started_event_id.put(
+                id(source), (weakref.ref(source), event.started_event_id, event.run_attempts + 1)
+            )
+            return
         self._end_span(event.started_event_id, error=event.error)
+
+    @staticmethod
+    def _tool_usage_will_retry(source: Any, event: "ToolUsageErrorEvent") -> bool:
+        # When a tool raises, ToolUsage (used by the ReAct text tool path) emits ToolUsageErrorEvent, then
+        # increments _run_attempts and calls use() again with the same tool call while _run_attempts is at most
+        # _max_parsing_attempts. Every attempt emits its own started and error events, but the LLM asked for (and
+        # receives the result of) only one tool call. The error event's run_attempts is the failed attempt's number.
+        from crewai.tools.tool_usage import ToolUsage  # pylint: disable=import-outside-toplevel
+
+        if not isinstance(source, ToolUsage):
+            return False
+        run_attempts = getattr(event, "run_attempts", None)
+        max_attempts = getattr(source, "_max_parsing_attempts", None)
+        return isinstance(run_attempts, int) and isinstance(max_attempts, int) and run_attempts < max_attempts
 
     def _on_llm_start(self, source: "BaseLLM", event: "LLMCallStartedEvent") -> None:
         attributes: Dict[str, Any] = {
@@ -801,6 +838,9 @@ class OpenTelemetryEventHandler:
         removed_event_ids = {event_id for event_id, _entry in removed_span_entries}
         self._task_or_agent_id_to_started_llm_event_id.pop_items_if_matches(
             lambda _, event_id: event_id in removed_event_ids
+        )
+        self._retrying_tool_usage_id_to_started_event_id.pop_items_if_matches(
+            lambda _, pending: pending[1] in removed_event_ids
         )
         for _, entry in reversed(removed_span_entries):
             if entry.span.is_recording():
