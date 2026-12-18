@@ -1,3 +1,6 @@
 crewai[bedrock]>=1.10.0
+# crewai imports jinja2 at import time (crewai.flow.visualization) but does not declare it. It used to arrive through
+# instructor, which crewai 1.15.53 moved behind the `litellm` extra, so `from crewai import ...` fails without this.
+jinja2
 starlette
 uvicorn
