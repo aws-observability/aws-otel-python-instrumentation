@@ -5,9 +5,22 @@ patches: the decisions it makes in a process started the way the operator starts
 
 import json
 import re
+import subprocess
 import sys
+import zipapp
 
-from conftest import AUTO_INSTRUMENTATION, operator_pythonpath, run_in_container, run_python, write_distribution
+import pytest
+from conftest import (
+    AUTO_INSTRUMENTATION,
+    STATE_SCRIPT,
+    failing_instrumentor_site,
+    operator_pythonpath,
+    python_image,
+    read_records,
+    run_in_container,
+    run_python,
+    write_distribution,
+)
 
 
 def _bundle_entries(state, payload):
@@ -113,7 +126,9 @@ def test_general_library_shadowed_by_an_earlier_entry_does_not_deactivate(payloa
 
 
 # ADOT patch 0004: the warning used to carry the whole command line, so any secret in the arguments went to stderr.
+# With the hooks, skips print the [aws-instrumentation] line instead (test_adot_hooks.py); without them, this warning.
 def test_skip_warning_names_the_program_but_not_its_arguments(payload):
+    (payload / "_adot_hooks.py").unlink()
     bootstrap = payload / "_otel_packaging_sitecustomize.py"
     text = re.sub(r"_SUPPORTED_PYTHON_MINORS = \([0-9, ]*\)", "_SUPPORTED_PYTHON_MINORS = (99,)", bootstrap.read_text())
     bootstrap.write_text(text)
@@ -121,6 +136,233 @@ def test_skip_warning_names_the_program_but_not_its_arguments(payload):
     assert "unsupported Python version" in stderr
     assert "[-c]" in stderr
     assert "hunter2" not in stderr
+
+
+# ADOT patch 0005: every path that leaves the process uninstrumented names its reason code, for the skip record the
+# agent reads and for the one stderr line.
+def _narrow_allowlist(payload, _tmp_path):
+    bootstrap = payload / "_otel_packaging_sitecustomize.py"
+    text = re.sub(r"_SUPPORTED_PYTHON_MINORS = \([0-9, ]*\)", "_SUPPORTED_PYTHON_MINORS = (99,)", bootstrap.read_text())
+    bootstrap.write_text(text)
+    return [], {}
+
+
+def _unusable_config_file(payload, tmp_path):
+    # The bootstrap validates the file with otel-config-check next to the bundle, which the Injector layout ships and
+    # the ADOT image does not; a stand-in that rejects every file.
+    validator = payload.parent / "otel-config-check"
+    validator.write_text("#!/bin/sh\necho 'file_format is missing'\nexit 1\n")
+    validator.chmod(0o755)
+    return [], {"OTEL_CONFIG_FILE": str(tmp_path / "config.yaml")}
+
+
+def _unsupported_protocol(_payload, _tmp_path):
+    return [], {"OTEL_EXPORTER_OTLP_PROTOCOL": "http/json"}
+
+
+def _missing_dependency_list(payload, _tmp_path):
+    (payload / f"cp3{sys.version_info[1]}" / "all-dependencies.txt").unlink()
+    return [], {}
+
+
+def _shadowed_api(_payload, tmp_path):
+    vendor = tmp_path / "vendor"
+    write_distribution(vendor, "opentelemetry_api-1.27.0", "opentelemetry-api", "1.27.0")
+    return [vendor], {}
+
+
+def _failing_initialization(_payload, _tmp_path):
+    return [], {"FAKE_INITIALIZE": "raise"}
+
+
+def _broken_packaging_library(_payload, tmp_path):
+    # Any error the checks do not handle themselves: here, the packaging library raising on import.
+    broken = tmp_path / "broken" / "packaging"
+    broken.mkdir(parents=True)
+    (broken / "__init__.py").write_text("raise RuntimeError('broken packaging library')\n")
+    return [broken.parent], {}
+
+
+@pytest.mark.parametrize(
+    "setup, code",
+    [
+        (_narrow_allowlist, "python_version_unsupported"),
+        (_unusable_config_file, "config_file_invalid"),
+        (_unsupported_protocol, "otlp_protocol_unsupported"),
+        (_missing_dependency_list, "payload_incomplete"),
+        (_shadowed_api, "dependency_conflict"),
+        (_failing_initialization, "init_failed"),
+        (_broken_packaging_library, "bootstrap_error"),
+    ],
+)
+def test_every_skip_names_its_reason_code(payload, tmp_path, setup, code):
+    customer_entries, extra_env = setup(payload, tmp_path)
+    extra_env["OTEL_RESOURCE_ATTRIBUTES"] = "k8s.container.name=app"
+    state, stderr = run_python(operator_pythonpath(payload, *customer_entries), extra_env)
+    assert _bundle_entries(state, payload) == []
+    assert stderr.splitlines()[-1].startswith(f"[aws-instrumentation] SDK skipped: reason={code} detail=")
+    assert [record["reason"] for record in read_records(payload)["app"]] == [code]
+
+
+def test_skip_without_the_hooks_still_warns_without_the_arguments(payload):
+    # A payload without _adot_hooks.py changes no decision: upstream's warning, minus the command line.
+    (payload / "_adot_hooks.py").unlink()
+    state, stderr = run_python(operator_pythonpath(payload), {"FAKE_INITIALIZE": "raise"}, args=["--password=s3cr3t"])
+    assert _bundle_entries(state, payload) == []
+    assert "cannot auto-instrument Python process: error when importing/initializing" in stderr
+    assert "s3cr3t" not in stderr
+
+
+# ADOT patch 0006, the original general libraries after the application's: an application that pins its own
+# urllib3 (requests 2.31 with urllib3 1.26.20) got the payload's urllib3 2.x instead, which broke it on every Python,
+# and crashed it on Python 3.9.
+def test_general_libraries_come_after_the_applications_packages(payload):
+    state, _ = run_python(operator_pythonpath(payload))
+    assert state["sys_path"][-1] == str(payload / "deps")
+    assert state["sys_path"].index(str(payload)) < _first_site_packages_index(state)
+    assert _first_site_packages_index(state) < len(state["sys_path"]) - 1
+
+
+def _import_urllib3(payload, *application_entries):
+    script = "import json, urllib3; print('STATE ' + json.dumps(urllib3.SOURCE))"
+    pythonpath = operator_pythonpath(payload) + "".join(":" + str(entry) for entry in application_entries)
+    return run_python(pythonpath, script=script)[0]
+
+
+def test_application_keeps_its_own_general_library(payload, tmp_path):
+    # Appended after the payload, which is where the application's site-packages are.
+    application = tmp_path / "application-site-packages"
+    write_distribution(
+        application, "urllib3-1.26.20", "urllib3", "1.26.20", {"urllib3/__init__.py": "SOURCE = 'application'\n"}
+    )
+    assert _import_urllib3(payload, application) == "application"
+
+
+def test_general_library_the_application_lacks_comes_from_the_payload(payload):
+    assert _import_urllib3(payload) == "payload"
+
+
+def test_application_pinning_urllib3_1_26_keeps_it_and_is_instrumented(real_payload, tmp_path):
+    application = tmp_path / "application-site-packages"
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--quiet", "--target", str(application),
+         "requests==2.31.0", "urllib3==1.26.20"],
+        check=True, capture_output=True, text=True,
+    )  # fmt: skip
+    script = (
+        "import json, requests, urllib3; print('STATE ' + json.dumps({"
+        "'urllib3': [urllib3.__version__, urllib3.__file__], 'requests': requests.__version__, "
+        "'instrumented': hasattr(requests.Session.send, '__wrapped__')}))"
+    )
+    state, stderr = run_python(
+        operator_pythonpath(real_payload) + ":" + str(application),
+        {"OTEL_TRACES_EXPORTER": "none", "OTEL_METRICS_EXPORTER": "none", "OTEL_LOGS_EXPORTER": "none"},
+        script=script,
+    )
+    assert state["urllib3"] == ["1.26.20", str(application / "urllib3" / "__init__.py")]
+    assert state["requests"] == "2.31.0"
+    assert state["instrumented"]
+    assert "[aws-instrumentation]" not in stderr
+
+
+# Reported in review: Python puts the script's directory on sys.path only after sitecustomize ran, so pinning the
+# opentelemetry namespace to the path it had then hid the opentelemetry packages an application ships in its own
+# directory (opentelemetry-semantic-conventions-ai, installed with the application's code).
+def test_application_directory_keeps_its_own_opentelemetry_packages(real_payload, tmp_path):
+    application = tmp_path / "application"
+    package = application / "opentelemetry" / "semconv_ai"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("SOURCE = 'application'\n")
+    script = (
+        "import json, opentelemetry.semconv_ai as semconv_ai, opentelemetry.trace as trace; "
+        "print('STATE ' + json.dumps([semconv_ai.SOURCE, trace.__file__]))"
+    )
+    state, _ = run_python(
+        operator_pythonpath(real_payload),
+        {"OTEL_TRACES_EXPORTER": "none", "OTEL_METRICS_EXPORTER": "none", "OTEL_LOGS_EXPORTER": "none"},
+        script=script,
+        cwd=application,
+    )
+    assert state[0] == "application"
+    # Our OpenTelemetry modules still come first.
+    assert state[1].startswith(str(real_payload) + "/")
+
+
+def test_application_moving_its_packages_forward_later_keeps_our_opentelemetry(real_payload, tmp_path):
+    # ADOT patch 0006 pins the opentelemetry namespace: an application that puts its own site-packages first after
+    # startup would otherwise get every opentelemetry module not imported yet from its own copies.
+    application = tmp_path / "application-site-packages"
+    marker = application / "opentelemetry" / "propagators" / "ot_trace" / "__init__.py"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("SOURCE = 'application'\n")
+    script = (
+        f"import json, sys; sys.path.insert(0, {str(application)!r}); "
+        "import opentelemetry.propagators.ot_trace as ot_trace; "
+        "print('STATE ' + json.dumps(ot_trace.__file__))"
+    )
+    location, _ = run_python(
+        operator_pythonpath(real_payload),
+        {"OTEL_TRACES_EXPORTER": "none", "OTEL_METRICS_EXPORTER": "none", "OTEL_LOGS_EXPORTER": "none"},
+        script=script,
+    )
+    assert location.startswith(str(real_payload) + "/")
+
+
+NO_EXPORTERS = {"OTEL_TRACES_EXPORTER": "none", "OTEL_METRICS_EXPORTER": "none", "OTEL_LOGS_EXPORTER": "none"}
+
+
+# Reported in review: the namespace path added only directories, so an application run as a zip archive (a zipapp)
+# could not import the opentelemetry packages it ships inside it.
+def test_zip_application_keeps_its_own_opentelemetry_packages(real_payload, tmp_path):
+    source = tmp_path / "application"
+    (source / "opentelemetry" / "semconv_ai").mkdir(parents=True)
+    (source / "opentelemetry" / "semconv_ai" / "__init__.py").write_text("SOURCE = 'application'\n")
+    (source / "__main__.py").write_text(
+        "import json, opentelemetry.semconv_ai as semconv_ai, opentelemetry.trace as trace\n"
+        "print('STATE ' + json.dumps([semconv_ai.SOURCE, trace.__file__]))\n"
+    )
+    archive = tmp_path / "application.pyz"
+    zipapp.create_archive(source, archive)
+    state, _ = run_python(operator_pythonpath(real_payload), NO_EXPORTERS, program=archive)
+    assert state[0] == "application"
+    # Our OpenTelemetry modules still come first.
+    assert state[1].startswith(str(real_payload) + "/")
+
+
+def _application_directory_with_protobuf(tmp_path, version):
+    """A directory with a protobuf installed in it (pip install --target next to the script) and the script."""
+    application = tmp_path / "application"
+    write_distribution(application, f"protobuf-{version}", "protobuf", version)
+    (application / "app.py").write_text(STATE_SCRIPT)
+    return application
+
+
+# Reported in review: Python puts the script's directory (or, for -c and -m, the working directory) on sys.path only
+# after sitecustomize ran, so the check for the oldest protobuf our SDK runs on did not see a protobuf installed there.
+# Our protobuf then served the application's generated code for protobuf 3.x, which fails on it.
+@pytest.mark.parametrize("started_as", ["script", "-c"])
+def test_old_protobuf_in_the_applications_directory_deactivates(real_payload, tmp_path, started_as):
+    application = _application_directory_with_protobuf(tmp_path, "3.20.3")
+    program = application / "app.py" if started_as == "script" else None
+    state, stderr = run_python(operator_pythonpath(real_payload), NO_EXPORTERS, program=program, cwd=application)
+    assert "reason=dependency_conflict" in stderr
+    assert "protobuf" in stderr
+    assert state["pythonpath"] is None or str(real_payload) not in state["pythonpath"]
+
+
+# Controls for the test above: a protobuf our SDK runs on in the same place, and an old one in a directory Python does
+# not put on sys.path (safe-path mode), leave the application instrumented.
+def test_supported_protobuf_in_the_applications_directory_does_not_deactivate(real_payload, tmp_path):
+    application = _application_directory_with_protobuf(tmp_path, "6.33.5")
+    _, stderr = run_python(operator_pythonpath(real_payload), NO_EXPORTERS, program=application / "app.py")
+    assert "[aws-instrumentation]" not in stderr
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="safe-path mode (PYTHONSAFEPATH) is Python 3.11+")
+def test_old_protobuf_in_a_directory_python_does_not_add_does_not_deactivate(real_payload, tmp_path):
+    application = _application_directory_with_protobuf(tmp_path, "3.20.3")
+    _, stderr = run_python(operator_pythonpath(real_payload), dict(NO_EXPORTERS, PYTHONSAFEPATH="1"), cwd=application)
+    assert "[aws-instrumentation]" not in stderr
 
 
 # The tests below start the payload of the built operator image (the image_payload fixture), not the fake one: they
@@ -172,9 +414,9 @@ print("STATE " + json.dumps({
 """
 
 
-def _run_built_image(image_payload, python_image, copy_in=()):
+def _run_built_image(image_payload, image, copy_in=()):
     result = run_in_container(
-        python_image,
+        image,
         ["python", "-c", IMAGE_STATE_SCRIPT],
         env=OPERATOR_ENV,
         copy_in=[(image_payload, IMAGE_MOUNT), *copy_in],
@@ -186,11 +428,28 @@ def _run_built_image(image_payload, python_image, copy_in=()):
 
 
 def test_built_image_starts_auto_instrumentation_on_a_supported_python(image_payload):
-    state, stderr = _run_built_image(image_payload, "python:3.11-slim")
+    state, stderr = _run_built_image(image_payload, python_image("3.11"))
     assert "cannot auto-instrument" not in stderr
     assert state["distro_loaded"]
     assert state["tracer_provider"] == "opentelemetry.sdk.trace.TracerProvider"
     assert state["urllib3"].startswith(IMAGE_MOUNT + "/")
+
+
+# Reported in review: no built-image test ran the real SDK into a failed initialization, so a change to the teardown or
+# to the order of the bootstrap's patches could break it without failing CI. The application ships an instrumentation
+# that raises once the payload's own instrumentations have started.
+def test_built_image_undoes_a_failed_initialization(image_payload, tmp_path):
+    site_packages = "/usr/local/lib/python3.11/site-packages"
+    application = failing_instrumentor_site(tmp_path)
+    state, stderr = _run_built_image(image_payload, python_image("3.11"), copy_in=[(f"{application}/.", site_packages)])
+    assert (
+        '[aws-instrumentation] SDK skipped: reason=init_failed detail="error when importing/initializing Python '
+        'OpenTelemetry auto-instrumentation: RuntimeError: instrumentor failed on purpose"'
+    ) in stderr
+    assert not state["distro_loaded"]
+    assert state["tracer_provider"] is None
+    assert [entry for entry in state["sys_path"] if entry.startswith(IMAGE_MOUNT)] == []
+    assert IMAGE_MOUNT not in state["pythonpath"]
 
 
 def test_built_image_skips_an_unsupported_python(image_payload, tmp_path):
@@ -200,9 +459,9 @@ def test_built_image_skips_an_unsupported_python(image_payload, tmp_path):
     (own_urllib3 / "__init__.py").write_text("__version__ = '1.26.20'\n")
     site_packages = "/usr/local/lib/python3.9/site-packages"
     state, stderr = _run_built_image(
-        image_payload, "python:3.9-slim", copy_in=[(own_urllib3, f"{site_packages}/urllib3")]
+        image_payload, python_image("3.9"), copy_in=[(own_urllib3, f"{site_packages}/urllib3")]
     )
-    assert "cannot auto-instrument Python process: unsupported Python version: 3.9" in stderr
+    assert 'SDK skipped: reason=python_version_unsupported detail="unsupported Python version: 3.9' in stderr
     assert not state["distro_loaded"]
     assert state["tracer_provider"] is None
     assert state["urllib3"] == f"{site_packages}/urllib3/__init__.py"
