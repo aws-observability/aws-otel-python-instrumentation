@@ -11,6 +11,10 @@ For any change that affects end users of this package, please add an entry under
 If your change does not need a CHANGELOG entry, add the "skip changelog" label to your PR.
 
 ## Unreleased
+- feat: Application Signals uses the span attribute `service.peer.name` as `RemoteService` (after
+  `aws.remote.service`, before `peer.service`), for example the callee name recorded by the CloudWatch plugin's
+  response peer feature
+  ([#1010](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1010))
 - fix(crewai): record `gen_ai.tool.definitions` on chat spans from the tools CrewAI sends, not the serialized copy in
   `LLMCallStartedEvent.tools`.
   ([#996](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/996))

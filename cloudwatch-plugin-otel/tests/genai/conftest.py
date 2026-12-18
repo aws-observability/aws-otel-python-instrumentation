@@ -15,7 +15,7 @@ from genai_helpers import (
     fake_openai_agents_module,
     fake_upstream_module,
 )
-from plugins.opentelemetry.cloudwatch import _auto_instrumentation
+from plugins.opentelemetry.cloudwatch import _auto_instrumentation, response_peer
 from plugins.opentelemetry.cloudwatch.genai import _pipeline, _settings, content_capture
 from plugins.opentelemetry.cloudwatch.genai import langchain as lc
 from plugins.opentelemetry.cloudwatch.genai import llama_index as li
@@ -58,6 +58,7 @@ def _uninstrument_all():
 
 
 def reset_plugin_state():
+    response_peer.uninstall()  # the real pre step installs it; keep it out of the other tests
     _auto_instrumentation._results.clear()
     _settings._warned.clear()
     _settings._debugged.clear()

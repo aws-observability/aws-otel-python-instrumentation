@@ -51,10 +51,11 @@ def _warn_shadowed(logger: logging.Logger, shadow: str, exc: Exception) -> None:
             traceback.print_exception(exc, file=sys.stderr)
 
 
-def _call(hook_name: str) -> None:
+def _call(hook_name: str, genai_only: bool) -> None:
     global _shadow_reported  # pylint: disable=global-statement
-    # Cheap early returns (the hooks only do GenAI work today); `_settings` warns about an invalid kill switch.
-    if os.environ.get(CW_PLUGIN_GENAI_ENABLED, "").strip().lower() == "false":
+    # Cheap early returns. Post hooks only do GenAI work; pre hooks also install response peer, which the GenAI kill
+    # switch does not turn off. `_settings` warns about an invalid kill switch.
+    if genai_only and os.environ.get(CW_PLUGIN_GENAI_ENABLED, "").strip().lower() == "false":
         return
     if os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true":
         return
@@ -79,8 +80,8 @@ def _call(hook_name: str) -> None:
 
 
 def pre_instrument() -> None:
-    _call("pre_instrument")
+    _call("pre_instrument", genai_only=False)
 
 
 def post_instrument() -> None:
-    _call("post_instrument")
+    _call("post_instrument", genai_only=True)

@@ -69,6 +69,11 @@ NET_PEER_NAME = _semconv(_NETWORK_INCUBATING, "NET_PEER_NAME", "net.peer.name")
 NET_HOST_NAME = _semconv(_NETWORK_INCUBATING, "NET_HOST_NAME", "net.host.name")
 NET_PEER_PORT = _semconv(_NETWORK_INCUBATING, "NET_PEER_PORT", "net.peer.port")
 NET_HOST_PORT = _semconv(_NETWORK_INCUBATING, "NET_HOST_PORT", "net.host.port")
+# The callee's own service.name, as it reported it in the x-otel-service-name response header (set on
+# CLIENT spans by the plugin's response peer feature).
+# https://opentelemetry.io/docs/specs/semconv/registry/attributes/service/
+_SERVICE_INCUBATING = "opentelemetry.semconv._incubating.attributes.service_attributes"
+PEER_SERVICE_NAME = _semconv(_SERVICE_INCUBATING, "SERVICE_PEER_NAME", "service.peer.name")
 
 # GenAI (https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-metrics/)
 _GEN_AI_INCUBATING = "opentelemetry.semconv._incubating.attributes.gen_ai_attributes"
