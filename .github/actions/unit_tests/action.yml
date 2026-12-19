@@ -34,6 +34,44 @@ runs:
       shell: bash
       run: echo "ADOT_WHEEL=$(realpath '${{ inputs.wheel_path }}')" >> "$GITHUB_ENV"
 
+    # Every tox env pip-installs five packages from the CORE_REPO/CONTRIB_REPO git URLs in tox.ini, so one job runs
+    # ~50 parallel GitHub clones and some time out ("SSL connection timeout", ~300s each). Clone each repo once with
+    # retries, then have git serve those URLs from the local copy (url.<local>.insteadOf, passed into tox through
+    # GIT_CONFIG_*). tox.ini stays the source of truth for the URLs and branch.
+    - name: Mirror OpenTelemetry repos used by tox
+      shell: bash
+      run: |
+        MIRROR_DIR="${RUNNER_TEMP:-/tmp}/otel-git-mirrors"
+        mkdir -p "$MIRROR_DIR"
+        i=0
+        for var in CORE_REPO CONTRIB_REPO; do
+          spec=$(sed -nE "s#^ *${var}=git\+(https://[^@]+)@(.+)\$#\1 \2#p" tox.ini)
+          read -r url branch <<< "$spec"
+          if [ -z "$url" ] || [ -z "$branch" ]; then
+            echo "::error::could not parse ${var} from tox.ini"
+            exit 1
+          fi
+          dest="$MIRROR_DIR/$(basename "$url")"
+          for attempt in 1 2 3; do
+            rm -rf "$dest"
+            if timeout 180 git clone --quiet --bare --depth 1 --single-branch --branch "$branch" "$url" "$dest"; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "::error::failed to clone $url@$branch after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::clone of $url failed (attempt $attempt); retrying"
+            sleep $((attempt * 15))
+          done
+          {
+            echo "GIT_CONFIG_KEY_${i}=url.file://${dest}.insteadOf"
+            echo "GIT_CONFIG_VALUE_${i}=${url}"
+          } >> "$GITHUB_ENV"
+          i=$((i + 1))
+        done
+        echo "GIT_CONFIG_COUNT=${i}" >> "$GITHUB_ENV"
+
     - name: Run unit tests/benchmarks with tox
       shell: bash
       run: |
