@@ -74,8 +74,14 @@ from amazon.opentelemetry.distro._utils import (
     is_agent_observability_enabled,
     is_agentcore_runtime_environment,
     is_installed,
+    is_lambda_environment,
 )
-from amazon.opentelemetry.distro.aws_opentelemetry_configurator import APPLICATION_SIGNALS_ENABLED_CONFIG
+from amazon.opentelemetry.distro.aws_opentelemetry_configurator import (
+    APPLICATION_SIGNALS_ENABLED_CONFIG,
+    _is_application_signals_enabled,
+    is_cloudwatch_span_metrics_registered,
+)
+from amazon.opentelemetry.distro.cloudwatch_apm_mode import CloudWatchApmMode, resolve_apm_mode
 from amazon.opentelemetry.distro.debugger.debugger import initialize_debugger
 from amazon.opentelemetry.distro.patches._instrumentation_patch import apply_instrumentation_patches
 from opentelemetry import propagate
@@ -101,8 +107,11 @@ from opentelemetry.sdk.environment_variables import (
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
     OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION,
+    OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+    OTEL_EXPORTER_OTLP_METRICS_PROTOCOL,
     OTEL_EXPORTER_OTLP_PROTOCOL,
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+    OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
 )
 from opentelemetry.trace import get_tracer_provider
 from opentelemetry.util._importlib_metadata import EntryPoint, entry_points
@@ -122,6 +131,13 @@ _load._logger.setLevel(LEVELS.get(os.environ.get(OTEL_PYTHON_LOG_LEVEL, "error")
 AWS_GENAI_INSTRUMENTATION = "AWS_GENAI_INSTRUMENTATION"
 # Legacy: use AWS_GENAI_INSTRUMENTATION.
 AWS_AGENTIC_INSTRUMENTATION = "AWS_AGENTIC_INSTRUMENTATION"
+
+# CLOUDWATCH_APM_MODE=dual|v2 defaults: the CloudWatch agent's OTLP/HTTP receiver.
+DEFAULT_SPAN_METRICS_ENDPOINT = "http://localhost:4318/v1/metrics"
+DEFAULT_V2_TRACES_ENDPOINT = "http://localhost:4318/v1/traces"
+_HTTP_PROTOBUF = "http/protobuf"
+# Module of the standalone CloudWatch plugin's span metrics instrumentor (cloudwatch-plugin-otel).
+_CLOUDWATCH_PLUGIN_SPAN_METRICS_MODULE = "plugins.opentelemetry.cloudwatch.span_metrics"
 
 # Maps third-party instrumentor entry point names to their AWS native equivalents.
 # Used for mutual exclusion: only one side instruments each library at a time.
@@ -246,6 +262,9 @@ class AwsOpenTelemetryDistro(OpenTelemetryDistro):
             os.environ.setdefault(OTEL_METRICS_ADD_APPLICATION_SIGNALS_DIMENSIONS, "false")
             os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
 
+        # After the other distro defaults (agent observability included), which take precedence over the mode defaults.
+        _set_apm_mode_defaults()
+
         super(AwsOpenTelemetryDistro, self)._configure()
 
         if kwargs.get("apply_patches", True):
@@ -272,6 +291,13 @@ class AwsOpenTelemetryDistro(OpenTelemetryDistro):
           (auto/enabled/disabled) governs the aws_* side only. Third-party
           instrumentors are never touched here.
         """
+        if _is_cloudwatch_plugin_span_metrics(entry_point) and is_cloudwatch_span_metrics_registered():
+            _logger.info(
+                "Skipping the %s instrumentor of cloudwatch-plugin-otel: ADOT registers the CloudWatch plugin span "
+                "metrics itself (CLOUDWATCH_APM_MODE), so span metrics are produced once.",
+                entry_point.name,
+            )
+            return
         if is_agent_observability_enabled() and self._should_skip_instrumentor(entry_point):
             return
         super().load_instrumentor(entry_point, **kwargs)
@@ -308,3 +334,56 @@ class AwsOpenTelemetryDistro(OpenTelemetryDistro):
                 _logger.debug("Skipping %s: third-party %s is registered", aws_name, tp_name)
                 return True
         return False
+
+
+def _is_cloudwatch_plugin_span_metrics(entry_point: EntryPoint) -> bool:
+    module = (getattr(entry_point, "value", None) or "").split(":", 1)[0].strip()
+    return module == _CLOUDWATCH_PLUGIN_SPAN_METRICS_MODULE or module.startswith(
+        _CLOUDWATCH_PLUGIN_SPAN_METRICS_MODULE + "."
+    )
+
+
+def _env_value(name: str):
+    """The stripped value of an environment variable, or None when it is unset or empty (empty counts as unset)."""
+    value = os.environ.get(name, "").strip()
+    return value or None
+
+
+def _set_apm_mode_defaults() -> None:
+    """Defaults for CLOUDWATCH_APM_MODE=dual and v2, with Application Signals enabled outside AWS Lambda.
+
+    Span metrics are exported by the standard OTLP metrics exporter to the CloudWatch agent (:4318), and in v2 traces
+    go to the agent's OTLP endpoint (:4318) as well. Each default is only set when the customer left it, and its
+    generic OTEL_EXPORTER_OTLP_* fallback, unset or empty; a value the customer set always wins. v1 sets nothing."""
+    if not _is_application_signals_enabled() or is_lambda_environment():
+        return
+    mode = resolve_apm_mode()
+    if not mode.emits_span_metrics:
+        return
+
+    if _env_value(OTEL_METRICS_EXPORTER) is None:
+        os.environ[OTEL_METRICS_EXPORTER] = "otlp"
+
+    metrics_protocol = _env_value(OTEL_EXPORTER_OTLP_METRICS_PROTOCOL) or _env_value(OTEL_EXPORTER_OTLP_PROTOCOL)
+    if metrics_protocol is None:
+        metrics_protocol = _HTTP_PROTOBUF
+        os.environ[OTEL_EXPORTER_OTLP_METRICS_PROTOCOL] = metrics_protocol
+    # The :4318 default is an OTLP/HTTP endpoint; with a customer-chosen gRPC protocol the exporter's own default
+    # endpoint applies instead.
+    if (
+        metrics_protocol == _HTTP_PROTOBUF
+        and _env_value(OTEL_EXPORTER_OTLP_METRICS_ENDPOINT) is None
+        and _env_value(OTEL_EXPORTER_OTLP_ENDPOINT) is None
+    ):
+        os.environ[OTEL_EXPORTER_OTLP_METRICS_ENDPOINT] = DEFAULT_SPAN_METRICS_ENDPOINT
+
+    if mode is CloudWatchApmMode.V2:
+        traces_protocol = (
+            _env_value(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL) or _env_value(OTEL_EXPORTER_OTLP_PROTOCOL) or _HTTP_PROTOBUF
+        )
+        if (
+            traces_protocol == _HTTP_PROTOBUF
+            and _env_value(OTEL_EXPORTER_OTLP_TRACES_ENDPOINT) is None
+            and _env_value(OTEL_EXPORTER_OTLP_ENDPOINT) is None
+        ):
+            os.environ[OTEL_EXPORTER_OTLP_TRACES_ENDPOINT] = DEFAULT_V2_TRACES_ENDPOINT

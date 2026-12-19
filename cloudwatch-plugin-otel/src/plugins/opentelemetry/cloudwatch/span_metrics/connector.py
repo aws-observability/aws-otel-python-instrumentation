@@ -4,7 +4,17 @@ import logging
 import os
 from typing import Any, Dict, Optional
 
-from plugins.opentelemetry.cloudwatch.span_metrics._constants import (
+from typing_extensions import override
+
+from opentelemetry.context import Context
+from opentelemetry.environment_variables import OTEL_METRICS_EXPORTER
+from opentelemetry.metrics import Meter, MeterProvider, NoOpCounter, NoOpHistogram, get_meter
+from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
+from opentelemetry.trace import SpanKind
+from opentelemetry.trace.status import StatusCode
+
+from ..version import __version__
+from ._constants import (
     AWS_DYNAMODB_TABLE_NAMES,
     AWS_LAMBDA_INVOKED_ARN,
     AWS_S3_BUCKET,
@@ -52,15 +62,6 @@ from plugins.opentelemetry.cloudwatch.span_metrics._constants import (
     SERVER_PORT,
     _SpanMetrics,
 )
-from plugins.opentelemetry.cloudwatch.version import __version__
-from typing_extensions import override
-
-from opentelemetry.context import Context
-from opentelemetry.environment_variables import OTEL_METRICS_EXPORTER
-from opentelemetry.metrics import Meter, MeterProvider, NoOpCounter, NoOpHistogram, get_meter
-from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
-from opentelemetry.trace import SpanKind
-from opentelemetry.trace.status import StatusCode
 
 _logger = logging.getLogger(__name__)
 
@@ -80,9 +81,15 @@ class SpanMetricsConnector(SpanProcessor):
     Args:
         meter_provider: The `MeterProvider` used to obtain the meter. Falls back to
             the global `MeterProvider` when omitted.
+        mark_spans: Whether spans get the `aws.otel.span.metrics.schema` marker, which
+            tells the CloudWatch backend that these metrics were already derived and
+            must not be generated again from the spans. When omitted, spans are marked
+            only if `OTEL_METRICS_EXPORTER` includes `otlp` (its default when unset).
+            A host distribution that decides itself whether the metrics are exported
+            passes `True`. Spans are never marked while the meter is a no-op.
     """
 
-    def __init__(self, meter_provider: Optional[MeterProvider] = None) -> None:
+    def __init__(self, meter_provider: Optional[MeterProvider] = None, mark_spans: Optional[bool] = None) -> None:
         self.enabled = True
         meter: Meter = get_meter(_SpanMetrics.SCOPE_NAME, __version__, meter_provider)
         self._calls_counter = meter.create_counter(_SpanMetrics.CALLS_NAME, unit=_SpanMetrics.CALLS_UNIT)
@@ -94,12 +101,13 @@ class SpanMetricsConnector(SpanProcessor):
         self.is_recording = not isinstance(self._calls_counter, NoOpCounter) or not isinstance(
             self._duration_histogram, NoOpHistogram
         )
-        # OTLP is the default metrics exporter when OTEL_METRICS_EXPORTER is unset.
-        configured_metrics_exporters = {
-            exporter.strip().lower() for exporter in os.environ.get(OTEL_METRICS_EXPORTER, "otlp").split(",")
-        }
-        is_metrics_exporter_configured = "otlp" in configured_metrics_exporters
-        self.is_metrics_active = self.is_recording and is_metrics_exporter_configured
+        if mark_spans is None:
+            # OTLP is the default metrics exporter when OTEL_METRICS_EXPORTER is unset.
+            configured_metrics_exporters = {
+                exporter.strip().lower() for exporter in os.environ.get(OTEL_METRICS_EXPORTER, "otlp").split(",")
+            }
+            mark_spans = "otlp" in configured_metrics_exporters
+        self.is_metrics_active = self.is_recording and bool(mark_spans)
 
     @override
     def on_start(self, span: Span, parent_context: Optional[Context] = None) -> None:

@@ -40,6 +40,15 @@ tests:
       - "3.12"
       - "3.13"
       - "3.14"
+  - name: django/apm_mode
+    paths:
+      - apm_mode
+    versions:
+      - "3.10"
+      - "3.11"
+      - "3.12"
+      - "3.13"
+      - "3.14"
   - name: pymysql
     paths:
       - pymysql

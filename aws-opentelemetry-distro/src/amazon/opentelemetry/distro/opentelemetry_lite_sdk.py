@@ -779,6 +779,9 @@ def configure_lite_mode():
     from opentelemetry.propagators.composite import CompositePropagator
     from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
+    if os.environ.get("CLOUDWATCH_APM_MODE", "").strip():
+        logger.info("CLOUDWATCH_APM_MODE is ignored on AWS Lambda; Lambda behavior is unchanged.")
+
     provider = TracerProvider()
     endpoint = os.environ.get("AWS_XRAY_DAEMON_ADDRESS", "127.0.0.1:2000")
     try:

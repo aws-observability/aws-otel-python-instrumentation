@@ -4,13 +4,16 @@
 
 # pylint: disable=too-many-lines
 
+import importlib
 import logging
 import os
 import re
+from functools import lru_cache
 from importlib.metadata import version
 from logging import Logger, getLogger
 from pathlib import Path
-from typing import ClassVar, Dict, List, Optional, Type, Union
+from types import ModuleType
+from typing import ClassVar, Dict, List, Optional, Tuple, Type, Union
 
 import yaml
 from typing_extensions import override
@@ -34,6 +37,13 @@ from amazon.opentelemetry.distro.aws_metric_attributes_span_exporter_builder imp
     AwsMetricAttributesSpanExporterBuilder,
 )
 from amazon.opentelemetry.distro.aws_span_metrics_processor_builder import AwsSpanMetricsProcessorBuilder
+from amazon.opentelemetry.distro.cloudwatch_apm_mode import (
+    CLOUDWATCH_APM_MODE_CONFIG,
+    CloudWatchApmMode,
+    is_apm_mode_set,
+    resolve_apm_mode,
+    resolve_apm_mode_and_warn,
+)
 from amazon.opentelemetry.distro.exporter.aws.metrics._auto_aws_emf_exporter import _AutoAwsEmfExporter
 from amazon.opentelemetry.distro.exporter.console.logs.compact_console_log_exporter import (
     CompactConsoleLogRecordExporter,
@@ -51,6 +61,7 @@ from amazon.opentelemetry.distro.sampler.aws_xray_remote_sampler import AwsXRayR
 from amazon.opentelemetry.distro.scope_based_exporter import ScopeBasedPeriodicExportingMetricReader
 from amazon.opentelemetry.distro.scope_based_filtering_view import ScopeBasedRetainingView
 from opentelemetry._logs import get_logger_provider, set_logger_provider
+from opentelemetry.environment_variables import OTEL_METRICS_EXPORTER
 from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter as OTLPHttpOTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -103,7 +114,7 @@ from opentelemetry.sdk.metrics.export import (
     MetricReader,
     PeriodicExportingMetricReader,
 )
-from opentelemetry.sdk.metrics.view import LastValueAggregation, View
+from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, LastValueAggregation, View
 from opentelemetry.sdk.resources import Resource, get_aggregated_resources
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
@@ -157,6 +168,10 @@ _AWS_OTLP_ENDPOINT_PATTERNS = {
 LAMBDA_SPAN_EXPORT_BATCH_SIZE = 10
 
 _logger: Logger = getLogger(__name__)
+
+# Whether this process registered the bundled CloudWatch plugin span metrics processor (CLOUDWATCH_APM_MODE=dual or
+# v2). The distro then skips the standalone plugin's instrumentor, so span metrics are produced once.
+_cloudwatch_span_metrics_registered = False
 
 
 class AwsOpenTelemetryConfigurator(_OTelSDKConfigurator):
@@ -213,17 +228,20 @@ def _initialize_components():
 
     resource = _customize_resource(get_aggregated_resources(resource_detectors).merge(Resource.create(auto_resource)))
 
+    apm_mode = _resolve_and_log_apm_mode()
+
     sampler_name = _get_sampler()
     sampler = _custom_import_sampler(sampler_name, resource)
 
-    _init_tracing(
+    trace_provider = _init_tracing(
         exporters=trace_exporters,
         id_generator=id_generator,
         sampler=sampler,
         resource=resource,
     )
 
-    _init_metrics(metric_exporters, resource)
+    meter_provider, has_metric_readers = _init_metrics(metric_exporters, resource)
+    _register_cloudwatch_span_metrics(apm_mode, trace_provider, meter_provider, has_metric_readers)
     logging_enabled = os.getenv(OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED, "false")
     if logging_enabled.strip().lower() == "true":
         _init_logging(log_exporters, resource)
@@ -362,12 +380,15 @@ def _init_tracing(
     _customize_span_processors(trace_provider, resource, original_sampler)
 
     set_tracer_provider(trace_provider)
+    return trace_provider
 
 
 def _init_metrics(
     exporters_or_readers: Dict[str, Union[Type[MetricExporter], Type[MetricReader]]],
     resource: Resource = None,
-):
+) -> Tuple[MeterProvider, bool]:
+    """Builds the global MeterProvider. Also returns whether the standard metrics pipeline has a reader, which in
+    CLOUDWATCH_APM_MODE dual and v2 exports the span metrics."""
     metric_readers = []
     emf_readers = []
     views = []
@@ -385,15 +406,150 @@ def _init_metrics(
             else:
                 metric_readers.append(PeriodicExportingMetricReader(_customize_metric_exporter(exporter)))
 
-    # Preserve runtime view selection: EMF readers have always been added after these views.
-    _customize_metric_exporters(metric_readers, views)
+    has_metric_readers = bool(metric_readers or emf_readers)
+    span_metrics = _import_vendored_span_metrics() if _get_apm_mode().emits_span_metrics else None
+    if span_metrics is not None:
+        views.append(_span_metrics_duration_view(span_metrics))
+    # Preserve runtime view selection: EMF readers have always been added after these views. With span metrics (dual)
+    # the EMF readers export them too, so the views must not keep only the runtime metrics then.
+    _customize_metric_exporters(
+        metric_readers,
+        views,
+        retain_runtime_only=not metric_readers and not (emf_readers and span_metrics is not None),
+    )
     metric_readers.extend(emf_readers)
 
     provider = MeterProvider(resource=resource, metric_readers=metric_readers, views=views)
     set_meter_provider(provider)
+    return provider, has_metric_readers
 
 
 # END The OpenTelemetry Authors code
+
+
+_VENDORED_SPAN_METRICS_MODULE = "amazon.opentelemetry.distro._vendor.cloudwatch_plugin.span_metrics"
+
+
+@lru_cache(maxsize=None)
+def _import_vendored_span_metrics() -> Optional[ModuleType]:
+    """The bundled CloudWatch plugin span metrics package, imported on first use so that v1 never loads it. If it
+    cannot be imported, logs a WARNING (once) and returns None: span metrics are off, the rest of the setup is not
+    affected."""
+    try:
+        importlib.import_module(f"{_VENDORED_SPAN_METRICS_MODULE}._constants")
+        return importlib.import_module(_VENDORED_SPAN_METRICS_MODULE)
+    except Exception:  # pylint: disable=broad-exception-caught
+        _logger.warning(
+            "%s: the bundled span metrics processor could not be loaded; span metrics are disabled.",
+            CLOUDWATCH_APM_MODE_CONFIG,
+            exc_info=True,
+        )
+        return None
+
+
+def _span_metrics_duration_view(span_metrics: ModuleType) -> View:
+    """Keeps traces.span.metrics.duration on the processor's explicit bucket boundaries. The distro defaults
+    OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION to exponential histograms, and the OTLP exporter's
+    preferred aggregation would override the instrument's bucket advisory; with the upstream SDK defaults the plugin
+    exports these explicit buckets."""
+    constants = span_metrics._constants._SpanMetrics  # pylint: disable=protected-access
+    return View(
+        meter_name=constants.SCOPE_NAME,
+        instrument_name=constants.DURATION_NAME,
+        aggregation=ExplicitBucketHistogramAggregation(boundaries=constants.DURATION_BUCKET_BOUNDARIES),
+    )
+
+
+def _resolve_and_log_apm_mode() -> CloudWatchApmMode:
+    """Resolves CLOUDWATCH_APM_MODE with Application Signals enabled and logs the result once per configuration.
+
+    On AWS Lambda the mode is ignored (Lambda never emits Application Signals metrics from the function), with an INFO
+    line when it is set. Without Application Signals it is ignored too."""
+    if is_lambda_environment():
+        if is_apm_mode_set():
+            _logger.info("%s is ignored on AWS Lambda; Lambda behavior is unchanged.", CLOUDWATCH_APM_MODE_CONFIG)
+        return CloudWatchApmMode.V1
+    if not _is_application_signals_enabled():
+        return CloudWatchApmMode.V1
+    mode = resolve_apm_mode_and_warn()
+    _logger.info("CloudWatch APM mode: %s", mode.config_value)
+    return mode
+
+
+def _get_apm_mode() -> CloudWatchApmMode:
+    """The CLOUDWATCH_APM_MODE in effect: v1 unless Application Signals is enabled outside AWS Lambda."""
+    if not _is_application_signals_enabled() or is_lambda_environment():
+        return CloudWatchApmMode.V1
+    return resolve_apm_mode()
+
+
+def _metrics_exporter_names() -> List[str]:
+    return [name.strip().lower() for name in os.environ.get(OTEL_METRICS_EXPORTER, "").split(",") if name.strip()]
+
+
+def _is_metrics_export_enabled() -> bool:
+    """Whether OTEL_METRICS_EXPORTER names at least one exporter and not ``none`` (which upstream also disables)."""
+    names = _metrics_exporter_names()
+    return bool(names) and "none" not in names
+
+
+def _register_cloudwatch_span_metrics(
+    apm_mode: CloudWatchApmMode,
+    tracer_provider: TracerProvider,
+    meter_provider: MeterProvider,
+    has_metric_readers: bool = True,
+) -> None:
+    """Registers the bundled CloudWatch plugin span metrics processor (dual and v2).
+
+    Its metrics go through the standard metrics pipeline (OTEL_METRICS_EXPORTER, by default OTLP to :4318). Not with
+    OTEL_METRICS_EXPORTER=none or without any metrics reader: nothing would export them, and the processor's span
+    marker would make the CloudWatch backend skip those spans when it generates span metrics. As in the plugin, spans
+    are only marked when the OTLP metrics exporter is configured, the exporter that sends the span metrics to
+    CloudWatch."""
+    global _cloudwatch_span_metrics_registered  # pylint: disable=global-statement
+    if not apm_mode.emits_span_metrics:
+        return
+    if not _is_metrics_export_enabled():
+        _logger.warning(
+            "%s=%s but OTEL_METRICS_EXPORTER=%s: span metrics are disabled. Unset OTEL_METRICS_EXPORTER or set it "
+            "to otlp.",
+            CLOUDWATCH_APM_MODE_CONFIG,
+            apm_mode.config_value,
+            os.environ.get(OTEL_METRICS_EXPORTER, ""),
+        )
+        return
+    if not has_metric_readers:
+        _logger.warning(
+            "%s=%s but no metrics exporter is active for OTEL_METRICS_EXPORTER=%s: span metrics are disabled.",
+            CLOUDWATCH_APM_MODE_CONFIG,
+            apm_mode.config_value,
+            os.environ.get(OTEL_METRICS_EXPORTER, ""),
+        )
+        return
+    span_metrics = _import_vendored_span_metrics()
+    if span_metrics is None:
+        return
+    mark_spans = "otlp" in _metrics_exporter_names()
+    if not mark_spans:
+        _logger.warning(
+            "%s=%s with OTEL_METRICS_EXPORTER=%s: span metrics do not go to CloudWatch over OTLP, so spans are not "
+            "marked as already metered. Include otlp in OTEL_METRICS_EXPORTER to send them to the CloudWatch agent.",
+            CLOUDWATCH_APM_MODE_CONFIG,
+            apm_mode.config_value,
+            os.environ.get(OTEL_METRICS_EXPORTER, ""),
+        )
+    tracer_provider.add_span_processor(
+        span_metrics.SpanMetricsConnector(meter_provider=meter_provider, mark_spans=mark_spans)
+    )
+    _cloudwatch_span_metrics_registered = True
+    _logger.info(
+        "CloudWatch plugin span metrics enabled (traces.span.metrics.*), exported by the configured metrics exporter"
+    )
+
+
+def is_cloudwatch_span_metrics_registered() -> bool:
+    """Whether ADOT registered the bundled CloudWatch plugin span metrics processor in this process."""
+    return _cloudwatch_span_metrics_registered
 
 
 def _export_unsampled_span_for_lambda(trace_provider: TracerProvider, resource: Resource = None):
@@ -640,6 +796,12 @@ def _customize_span_processors(provider: TracerProvider, resource: Resource, sam
         _export_unsampled_span_for_lambda(provider, resource)
         return
 
+    if not _get_apm_mode().emits_application_signals_metrics:
+        # CLOUDWATCH_APM_MODE=v2: the CloudWatch plugin span metrics replace the Application Signals metrics. The
+        # record-forcing sampler and the aws.* span attributes stay.
+        _logger.info("AWS Application Signals enabled without Application Signals metrics (CLOUDWATCH_APM_MODE=v2)")
+        return
+
     # Construct meterProvider
     _logger.info("AWS Application Signals enabled")
     otel_metric_exporter = ApplicationSignalsExporterProvider().create_exporter()
@@ -707,17 +869,27 @@ def _customize_metric_exporter(metric_exporter: MetricExporter) -> MetricExporte
     return aws_metric_exporter
 
 
-def _customize_metric_exporters(metric_readers: List[MetricReader], views: List[View]) -> None:
-    if _is_application_signals_runtime_enabled():
-        _get_runtime_metric_views(views, 0 == len(metric_readers))
+def _customize_metric_exporters(
+    metric_readers: List[MetricReader], views: List[View], retain_runtime_only: Optional[bool] = None
+) -> None:
+    if not _is_application_signals_runtime_enabled():
+        return
+    # CLOUDWATCH_APM_MODE=v2 has no Application Signals metrics exporter: runtime metrics go through the standard
+    # metrics exporter with everything else, with the same runtime views (gauges for the last-value metrics).
+    if not _get_apm_mode().emits_application_signals_metrics:
+        _get_runtime_metric_views(views, False)
+        return
+    if retain_runtime_only is None:
+        retain_runtime_only = 0 == len(metric_readers)
+    _get_runtime_metric_views(views, retain_runtime_only)
 
-        application_signals_metric_exporter = ApplicationSignalsExporterProvider().create_exporter()
-        scope_based_periodic_exporting_metric_reader = ScopeBasedPeriodicExportingMetricReader(
-            exporter=application_signals_metric_exporter,
-            export_interval_millis=_get_metric_export_interval(),
-            registered_scope_names={SYSTEM_METRICS_INSTRUMENTATION_SCOPE_NAME},
-        )
-        metric_readers.append(scope_based_periodic_exporting_metric_reader)
+    application_signals_metric_exporter = ApplicationSignalsExporterProvider().create_exporter()
+    scope_based_periodic_exporting_metric_reader = ScopeBasedPeriodicExportingMetricReader(
+        exporter=application_signals_metric_exporter,
+        export_interval_millis=_get_metric_export_interval(),
+        registered_scope_names={SYSTEM_METRICS_INSTRUMENTATION_SCOPE_NAME},
+    )
+    metric_readers.append(scope_based_periodic_exporting_metric_reader)
 
 
 def _get_runtime_metric_views(views: List[View], retain_runtime_only: bool) -> None:
