@@ -16,6 +16,7 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
   RemoteService, `url.full` and `http.request.method` for RemoteOperation, `http.response.status_code` for
   error/fault metrics and adaptive sampling, `db.system.name`/`db.operation.name`/`db.query.text`/`db.namespace` for
   database spans, and `messaging.operation.type` for messaging spans. Legacy attributes still take precedence.
+  ([#1012](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1012))
 - fix(crewai): record `gen_ai.tool.definitions` on chat spans from the tools CrewAI sends, not the serialized copy in
   `LLMCallStartedEvent.tools`.
   ([#996](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/996))
