@@ -1,5 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
+# pylint: disable=too-many-lines
 import os
 import re
 from logging import DEBUG, Logger, getLogger
@@ -48,8 +49,10 @@ from amazon.opentelemetry.distro._aws_span_processing_util import (
     UNKNOWN_REMOTE_OPERATION,
     UNKNOWN_REMOTE_SERVICE,
     extract_api_path_value,
+    get_attribute_with_fallback,
     get_egress_operation,
     get_ingress_operation,
+    get_key_with_fallback,
     is_aws_sdk_span,
     is_db_span,
     is_key_present,
@@ -86,6 +89,14 @@ from opentelemetry.semconv._incubating.attributes.aws_attributes import (
     AWS_STEP_FUNCTIONS_STATE_MACHINE_ARN,
 )
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_MODEL
+from opentelemetry.semconv._incubating.attributes.messaging_attributes import MESSAGING_OPERATION_TYPE
+from opentelemetry.semconv.attributes.db_attributes import (
+    DB_NAMESPACE,
+    DB_OPERATION_NAME,
+    DB_QUERY_TEXT,
+    DB_SYSTEM_NAME,
+)
+from opentelemetry.semconv.attributes.network_attributes import NETWORK_PEER_ADDRESS, NETWORK_PEER_PORT
 from opentelemetry.semconv.trace import SpanAttributes
 
 # Pertinent OTEL attribute keys
@@ -94,18 +105,26 @@ _DB_NAME: str = SpanAttributes.DB_NAME
 _DB_OPERATION: str = SpanAttributes.DB_OPERATION
 _DB_STATEMENT: str = SpanAttributes.DB_STATEMENT
 _DB_SYSTEM: str = SpanAttributes.DB_SYSTEM
+_DB_NAMESPACE: str = DB_NAMESPACE
+_DB_OPERATION_NAME: str = DB_OPERATION_NAME
+_DB_QUERY_TEXT: str = DB_QUERY_TEXT
+_DB_SYSTEM_NAME: str = DB_SYSTEM_NAME
 _DB_USER: str = SpanAttributes.DB_USER
 _FAAS_INVOKED_NAME: str = SpanAttributes.FAAS_INVOKED_NAME
 _FAAS_TRIGGER: str = SpanAttributes.FAAS_TRIGGER
 _GRAPHQL_OPERATION_TYPE: str = SpanAttributes.GRAPHQL_OPERATION_TYPE
 _HTTP_METHOD: str = SpanAttributes.HTTP_METHOD
+_HTTP_REQUEST_METHOD: str = SpanAttributes.HTTP_REQUEST_METHOD
 _HTTP_URL: str = SpanAttributes.HTTP_URL
 _MESSAGING_OPERATION: str = SpanAttributes.MESSAGING_OPERATION
+_MESSAGING_OPERATION_TYPE: str = MESSAGING_OPERATION_TYPE
 _MESSAGING_SYSTEM: str = SpanAttributes.MESSAGING_SYSTEM
 _NET_PEER_NAME: str = SpanAttributes.NET_PEER_NAME
 _NET_PEER_PORT: str = SpanAttributes.NET_PEER_PORT
 _NET_SOCK_PEER_ADDR: str = SpanAttributes.NET_SOCK_PEER_ADDR
 _NET_SOCK_PEER_PORT: str = SpanAttributes.NET_SOCK_PEER_PORT
+_NETWORK_PEER_ADDRESS: str = NETWORK_PEER_ADDRESS
+_NETWORK_PEER_PORT: str = NETWORK_PEER_PORT
 _PEER_SERVICE: str = SpanAttributes.PEER_SERVICE
 _RPC_METHOD: str = SpanAttributes.RPC_METHOD
 _RPC_SERVICE: str = SpanAttributes.RPC_SERVICE
@@ -113,6 +132,7 @@ _SERVER_ADDRESS: str = SpanAttributes.SERVER_ADDRESS
 _SERVER_PORT: str = SpanAttributes.SERVER_PORT
 _SERVER_SOCKET_ADDRESS: str = SpanAttributes.SERVER_SOCKET_ADDRESS
 _SERVER_SOCKET_PORT: str = SpanAttributes.SERVER_SOCKET_PORT
+_URL_FULL: str = SpanAttributes.URL_FULL
 _AWS_TABLE_NAMES: str = SpanAttributes.AWS_DYNAMODB_TABLE_NAMES
 _AWS_BUCKET_NAME: str = SpanAttributes.AWS_S3_BUCKET
 
@@ -285,8 +305,10 @@ def _set_remote_service_and_operation(
     * Attributes are confirmed to have low-cardinality values, based on code analysis.
 
     if the selected attributes are still producing the UnknownRemoteService or UnknownRemoteOperation, `net.peer.name`,
-    `net.peer.port`, `net.peer.sock.addr`, `net.peer.sock.port`and 'http.url' will be used to derive the RemoteService.
-    And `http.method` and `http.url` will be used to derive the RemoteOperation.
+    `net.peer.port`, `net.peer.sock.addr`, `net.peer.sock.port`and 'http.url' will be used to derive the RemoteService,
+    falling back to the stable `server.address`/`server.port`, `network.peer.address`/`network.peer.port` and
+    `url.full`. And `http.method` (or `http.request.method`) and `http.url` (or `url.full`) will be used to derive the
+    RemoteOperation.
     """
     remote_service: str = UNKNOWN_REMOTE_SERVICE
     remote_operation: str = UNKNOWN_REMOTE_OPERATION
@@ -298,17 +320,25 @@ def _set_remote_service_and_operation(
         remote_service = _normalize_remote_service_name(span, _get_remote_service(span, _RPC_SERVICE))
         remote_operation = _get_remote_operation(span, _RPC_METHOD)
     elif is_db_span(span):
-        remote_service = _get_remote_service(span, _DB_SYSTEM)
+        remote_service = _get_remote_service(span, get_key_with_fallback(span, _DB_SYSTEM, _DB_SYSTEM_NAME))
+        # Legacy db.operation / db.statement are checked before their stable replacements
+        # (db.operation.name / db.query.text), so spans that carry any legacy attribute are unaffected.
         if is_key_present(span, _DB_OPERATION):
             remote_operation = _get_remote_operation(span, _DB_OPERATION)
-        else:
+        elif is_key_present(span, _DB_STATEMENT):
             remote_operation = _get_db_statement_remote_operation(span, _DB_STATEMENT)
+        elif is_key_present(span, _DB_OPERATION_NAME):
+            remote_operation = _get_remote_operation(span, _DB_OPERATION_NAME)
+        else:
+            remote_operation = _get_db_statement_remote_operation(span, _DB_QUERY_TEXT)
     elif is_key_present(span, _FAAS_INVOKED_NAME) or is_key_present(span, _FAAS_TRIGGER):
         remote_service = _get_remote_service(span, _FAAS_INVOKED_NAME)
         remote_operation = _get_remote_operation(span, _FAAS_TRIGGER)
-    elif is_key_present(span, _MESSAGING_SYSTEM) or is_key_present(span, _MESSAGING_OPERATION):
+    elif get_key_with_fallback(span, _MESSAGING_SYSTEM, _MESSAGING_OPERATION, _MESSAGING_OPERATION_TYPE) is not None:
         remote_service = _get_remote_service(span, _MESSAGING_SYSTEM)
-        remote_operation = _get_remote_operation(span, _MESSAGING_OPERATION)
+        remote_operation = _get_remote_operation(
+            span, get_key_with_fallback(span, _MESSAGING_OPERATION, _MESSAGING_OPERATION_TYPE)
+        )
     elif is_key_present(span, _GRAPHQL_OPERATION_TYPE):
         remote_service = _GRAPHQL
         remote_operation = _get_remote_operation(span, _GRAPHQL_OPERATION_TYPE)
@@ -414,13 +444,32 @@ def _generate_remote_service(span: ReadableSpan) -> str:
             port: str = str(span.attributes.get(_NET_SOCK_PEER_PORT))
             remote_service += ":" + port
     elif is_key_present(span, _HTTP_URL):
-        http_url: str = span.attributes.get(_HTTP_URL)
-        if http_url:
-            url: ParseResult = urlparse(http_url)
-            if url and url.netloc:
-                remote_service = url.netloc
+        remote_service = _get_remote_service_from_url(span.attributes.get(_HTTP_URL))
+    # Stable semantic convention fallbacks, checked only after all the legacy attributes above.
+    elif is_key_present(span, _SERVER_ADDRESS):
+        remote_service = _get_remote_service(span, _SERVER_ADDRESS)
+        if is_key_present(span, _SERVER_PORT):
+            port: str = str(span.attributes.get(_SERVER_PORT))
+            remote_service += ":" + port
+    elif is_key_present(span, _NETWORK_PEER_ADDRESS):
+        remote_service = _get_remote_service(span, _NETWORK_PEER_ADDRESS)
+        if is_key_present(span, _NETWORK_PEER_PORT):
+            port: str = str(span.attributes.get(_NETWORK_PEER_PORT))
+            remote_service += ":" + port
+    elif is_key_present(span, _URL_FULL):
+        remote_service = _get_remote_service_from_url(span.attributes.get(_URL_FULL))
     else:
         _log_unknown_attribute(AWS_REMOTE_SERVICE, span)
+
+    return remote_service
+
+
+def _get_remote_service_from_url(http_url: Optional[str]) -> str:
+    remote_service: str = UNKNOWN_REMOTE_SERVICE
+    if http_url:
+        url: ParseResult = urlparse(http_url)
+        if url and url.netloc:
+            remote_service = url.netloc
 
     return remote_service
 
@@ -431,13 +480,13 @@ def _generate_remote_operation(span: ReadableSpan) -> str:
     from http url string
     """
     remote_operation: str = UNKNOWN_REMOTE_OPERATION
-    if is_key_present(span, _HTTP_URL):
-        http_url: str = span.attributes.get(_HTTP_URL)
+    http_url: Optional[str] = get_attribute_with_fallback(span, _HTTP_URL, _URL_FULL)
+    if http_url is not None:
         url: ParseResult = urlparse(http_url)
         remote_operation = extract_api_path_value(url.path)
 
-    if is_key_present(span, _HTTP_METHOD):
-        http_method: str = span.attributes.get(_HTTP_METHOD)
+    http_method: Optional[str] = get_attribute_with_fallback(span, _HTTP_METHOD, _HTTP_REQUEST_METHOD)
+    if http_method is not None:
         remote_operation = http_method + " " + remote_operation
 
     if remote_operation == UNKNOWN_REMOTE_OPERATION:
@@ -671,21 +720,25 @@ def _get_db_connection(span: ReadableSpan) -> None:
     RemoteResourceIdentifier is populated with rule:
         ^[{db.name}|]?{address}[|{port}]?
 
+    {db.name} is {SpanAttributes.DB_NAME}, falling back to the stable {DB_NAMESPACE}.
+
     {address} attribute is retrieved in priority order:
     - {SpanAttributes.SERVER_ADDRESS},
     - {SpanAttributes.NET_PEER_NAME},
     - {SpanAttributes.SERVER_SOCKET_ADDRESS},
-    - {SpanAttributes.DB_CONNECTION_STRING}-Hostname
+    - {SpanAttributes.DB_CONNECTION_STRING}-Hostname,
+    - {NETWORK_PEER_ADDRESS}
 
     {port} attribute is retrieved in priority order:
     - {SpanAttributes.SERVER_PORT},
     - {SpanAttributes.NET_PEER_PORT},
     - {SpanAttributes.SERVER_SOCKET_PORT},
-    - {SpanAttributes.DB_CONNECTION_STRING}-Port
+    - {SpanAttributes.DB_CONNECTION_STRING}-Port,
+    - {NETWORK_PEER_PORT}
 
     If address is not present, neither RemoteResourceType nor RemoteResourceIdentifier will be provided.
     """
-    db_name: Optional[str] = span.attributes.get(_DB_NAME)
+    db_name: Optional[str] = get_attribute_with_fallback(span, _DB_NAME, _DB_NAMESPACE)
     db_connection: Optional[str] = None
 
     if is_key_present(span, _SERVER_ADDRESS):
@@ -703,6 +756,10 @@ def _get_db_connection(span: ReadableSpan) -> None:
     elif is_key_present(span, _DB_CONNECTION_STRING):
         connection_string: Optional[str] = span.attributes.get(_DB_CONNECTION_STRING)
         db_connection = _build_db_connection_string(connection_string)
+    elif is_key_present(span, _NETWORK_PEER_ADDRESS):
+        peer_address: Optional[str] = span.attributes.get(_NETWORK_PEER_ADDRESS)
+        peer_port: Optional[int] = span.attributes.get(_NETWORK_PEER_PORT)
+        db_connection = _build_db_connection(peer_address, peer_port)
 
     if db_connection and db_name:
         db_connection = _escape_delimiters(db_name) + "|" + db_connection

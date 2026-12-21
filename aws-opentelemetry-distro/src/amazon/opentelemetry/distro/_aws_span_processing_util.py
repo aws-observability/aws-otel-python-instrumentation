@@ -3,14 +3,17 @@
 """Utility module designed to support shared logic across AWS Span Processors."""
 import json
 import os
-from typing import Dict, List
+from typing import Dict, List, Optional
 from urllib.parse import ParseResult, urlparse
 
 from amazon.opentelemetry.distro._aws_attribute_keys import AWS_CONSUMER_PARENT_SPAN_KIND, AWS_LOCAL_OPERATION
 from amazon.opentelemetry.distro._utils import is_lambda_environment
 from opentelemetry.sdk.trace import InstrumentationScope, ReadableSpan
+from opentelemetry.semconv._incubating.attributes.messaging_attributes import MESSAGING_OPERATION_TYPE
+from opentelemetry.semconv.attributes.db_attributes import DB_OPERATION_NAME, DB_QUERY_TEXT, DB_SYSTEM_NAME
 from opentelemetry.semconv.trace import MessagingOperationValues, SpanAttributes
 from opentelemetry.trace import SpanKind
+from opentelemetry.util.types import AttributeValue
 
 # Default attribute values if no valid span attribute value is identified
 UNKNOWN_SERVICE: str = "UnknownService"
@@ -197,6 +200,25 @@ def is_key_present(span: ReadableSpan, key: str) -> bool:
     return span.attributes.get(key) is not None
 
 
+def get_key_with_fallback(span: ReadableSpan, *keys: str) -> Optional[str]:
+    """
+    Return the first of the given attribute keys that is present on the span, or None if none are.
+
+    Callers pass the legacy (deprecated) semantic convention key first and its stable replacement after it, so spans
+    emitting both (e.g. OTEL_SEMCONV_STABILITY_OPT_IN=http/dup or database/dup) keep resolving to the legacy value.
+    """
+    for key in keys:
+        if is_key_present(span, key):
+            return key
+    return None
+
+
+def get_attribute_with_fallback(span: ReadableSpan, *keys: str) -> Optional[AttributeValue]:
+    """Return the value of the first of the given attribute keys that is present on the span, or None."""
+    key: Optional[str] = get_key_with_fallback(span, *keys)
+    return span.attributes.get(key) if key is not None else None
+
+
 def is_aws_sdk_span(span: ReadableSpan) -> bool:
     # https://opentelemetry.io/docs/specs/otel/trace/semantic_conventions/instrumentation/aws-sdk/#common-attributes
     return "aws-api" == span.attributes.get(SpanAttributes.RPC_SYSTEM)
@@ -205,9 +227,16 @@ def is_aws_sdk_span(span: ReadableSpan) -> bool:
 # Check if the current Span adheres to database semantic conventions
 def is_db_span(span: ReadableSpan) -> bool:
     return (
-        is_key_present(span, SpanAttributes.DB_SYSTEM)
-        or is_key_present(span, SpanAttributes.DB_OPERATION)
-        or is_key_present(span, SpanAttributes.DB_STATEMENT)
+        get_key_with_fallback(
+            span,
+            SpanAttributes.DB_SYSTEM,
+            SpanAttributes.DB_OPERATION,
+            SpanAttributes.DB_STATEMENT,
+            DB_SYSTEM_NAME,
+            DB_OPERATION_NAME,
+            DB_QUERY_TEXT,
+        )
+        is not None
     )
 
 
@@ -224,7 +253,9 @@ def should_generate_dependency_metric_attributes(span: ReadableSpan) -> bool:
 
 
 def is_consumer_process_span(span: ReadableSpan) -> bool:
-    messaging_operation: str = span.attributes.get(SpanAttributes.MESSAGING_OPERATION)
+    messaging_operation: str = get_attribute_with_fallback(
+        span, SpanAttributes.MESSAGING_OPERATION, MESSAGING_OPERATION_TYPE
+    )
     return SpanKind.CONSUMER == span.kind and MessagingOperationValues.PROCESS == messaging_operation
 
 
