@@ -44,11 +44,13 @@ def test_shim_imports_only_the_standard_library_at_module_level():
 @pytest.mark.parametrize(
     "env,imports",
     [
-        ({}, True),
-        ({"CW_PLUGIN_GENAI_ENABLED": " False "}, False),
-        ({"OTEL_SDK_DISABLED": " True "}, False),
-        ({"OTEL_SDK_DISABLED": "false"}, True),
-        ({"CW_PLUGIN_GENAI_ENABLED": "bogus"}, True),  # `_settings` warns about it
+        ({}, {"pre_instrument": True, "post_instrument": True}),
+        # Pre steps include response peer, which the GenAI kill switch does not turn off.
+        ({"CW_PLUGIN_GENAI_ENABLED": " False "}, {"pre_instrument": True, "post_instrument": False}),
+        ({"OTEL_SDK_DISABLED": " True "}, {"pre_instrument": False, "post_instrument": False}),
+        ({"OTEL_SDK_DISABLED": "false"}, {"pre_instrument": True, "post_instrument": True}),
+        # `_settings` warns about it
+        ({"CW_PLUGIN_GENAI_ENABLED": "bogus"}, {"pre_instrument": True, "post_instrument": True}),
     ],
 )
 @pytest.mark.parametrize("hook", ["pre_instrument", "post_instrument"])
@@ -63,7 +65,7 @@ def test_kill_switch_and_sdk_disabled_return_before_importing_the_plugin_package
     monkeypatch.setattr(_auto_instrumentation, hook, lambda: None)
 
     getattr(shim, hook)()
-    assert (_IMPL in calls) is imports
+    assert (_IMPL in calls) is imports[hook]
 
 
 def test_settings_uses_the_shims_kill_switch_name():
@@ -237,7 +239,8 @@ def test_shim_lets_base_exceptions_from_the_import_propagate(failing_import):
 
 
 def test_step_lists():
-    assert [name for name, _ in _auto_instrumentation._PRE_STEPS] == ["content capture"]
+    assert [name for name, _ in _auto_instrumentation._PRE_STEPS] == ["content capture", "response peer"]
+    assert _auto_instrumentation._UNGATED_PRE_STEPS == {"response peer"}
     assert [name for name, _ in _auto_instrumentation._POST_STEPS] == [
         "langchain",
         "llama_index",
@@ -279,6 +282,32 @@ def test_no_step_runs_when_genai_is_disabled(monkeypatch, caplog, hook, steps, e
 
     getattr(_auto_instrumentation, hook)()
     assert ran == [] and caplog.records == []
+
+
+@pytest.mark.parametrize("env", [{"CW_PLUGIN_GENAI_ENABLED": "false"}, {}])
+def test_ungated_pre_steps_run_whatever_the_genai_kill_switch(monkeypatch, caplog, env):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    ran = []
+    monkeypatch.setattr(
+        _auto_instrumentation,
+        "_PRE_STEPS",
+        [("test.genai", lambda: ran.append("genai")), ("response peer", lambda: ran.append("response peer"))],
+    )
+
+    _auto_instrumentation.pre_instrument()
+    assert ran == (["response peer"] if env else ["genai", "response peer"])
+
+
+def test_ungated_steps_are_not_in_the_genai_summary(monkeypatch, caplog):
+    monkeypatch.setattr(lc, "_langchain_core_present", lambda: False)
+    monkeypatch.setattr(
+        _auto_instrumentation,
+        "_PRE_STEPS",
+        [("content capture", lambda: "NO_CONTENT (unset)"), ("response peer", lambda: "server=propagator")],
+    )
+    _run_hooks()
+    assert _summary(caplog) == ["CW-PLUGIN genai: content capture=NO_CONTENT (unset)"]
 
 
 def test_run_records_the_step_result():

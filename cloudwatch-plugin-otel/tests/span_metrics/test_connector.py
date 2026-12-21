@@ -11,7 +11,7 @@ import requests
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 from flask import Flask
-from plugins.opentelemetry.cloudwatch.span_metrics._constants import _SpanMetrics
+from plugins.opentelemetry.cloudwatch.span_metrics._constants import PEER_SERVICE_NAME, _SpanMetrics
 from plugins.opentelemetry.cloudwatch.span_metrics.connector import SpanMetricsConnector
 from plugins.opentelemetry.cloudwatch.version import __version__
 from sqlalchemy import create_engine, text
@@ -167,6 +167,7 @@ class TestSpanMetricsConnector(SpanMetricsConnectorTestBase):
             MESSAGING_SYSTEM: "kafka",
             MESSAGING_OPERATION_NAME: "publish",
             MESSAGING_DESTINATION_NAME: "orders",
+            PEER_SERVICE_NAME: "payments",
         }
         calls = self.record_span("all-attrs", kind=SpanKind.CLIENT, attributes=attributes)
         for key, value in attributes.items():
@@ -469,6 +470,23 @@ class TestSpanMetricsConnectorDerivedAttributes(SpanMetricsConnectorTestBase):
         # server.port is an int per semconv, not a string dimension.
         self.assertEqual(calls.attributes[SERVER_PORT], 8443)
         self.assertNotIn("network.peer.address", calls.attributes)
+
+    def test_peer_service_name_copied(self):
+        """service.peer.name (the callee's own service.name, from the response peer feature) is a dimension, so
+        each CLIENT series names both ends of a service graph edge."""
+        calls = self.record_span(
+            "peer-service",
+            kind=SpanKind.CLIENT,
+            attributes={PEER_SERVICE_NAME: "payments", SERVER_ADDRESS: "10.0.0.7", SERVER_PORT: 8080},
+        )
+        self.assertEqual(calls.attributes[PEER_SERVICE_NAME], "payments")
+        self.assertEqual(calls.attributes[SERVER_ADDRESS], "10.0.0.7")
+        duration = self.get_metric_data_point(_SpanMetrics.DURATION_NAME, "peer-service")
+        self.assertEqual(duration.attributes[PEER_SERVICE_NAME], "payments")
+
+    def test_peer_service_name_absent_when_not_on_span(self):
+        calls = self.record_span("no-peer-service", kind=SpanKind.CLIENT, attributes={SERVER_ADDRESS: "10.0.0.7"})
+        self.assertNotIn(PEER_SERVICE_NAME, calls.attributes)
 
     def test_legacy_peer_attributes_pass_through_under_legacy_keys(self):
         calls = self.record_span(

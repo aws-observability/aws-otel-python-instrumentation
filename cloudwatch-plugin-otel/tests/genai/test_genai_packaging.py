@@ -23,4 +23,7 @@ def test_entry_points_resolve_to_the_shim_and_span_metrics_is_kept():
         assert entry_point.load() is getattr(shim, hook)
     span_metrics = entry_points.pop(("opentelemetry_instrumentor", "span_metrics"))
     assert span_metrics.value == "plugins.opentelemetry.cloudwatch.span_metrics.instrumentor:SpanMetricsInstrumentor"
+    # The no-op that keeps opentelemetry-configuration from warning about our settings section.
+    config = entry_points.pop(("opentelemetry_instrumentor", "cloudwatch"))
+    assert config.value == "plugins.opentelemetry.cloudwatch._declarative_config:CloudWatchConfigInstrumentor"
     assert not entry_points
