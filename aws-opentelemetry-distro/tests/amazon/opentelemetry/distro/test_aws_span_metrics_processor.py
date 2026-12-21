@@ -32,6 +32,7 @@ _TEST_LATENCY_MILLIS: float = 150.0
 _TEST_LATENCY_NANOS: int = 150000000
 
 
+# pylint: disable=too-many-public-methods
 class TestAwsSpanMetricsProcessor(TestCase):
     # Tests can safely rely on an empty resource
     test_resource = Resource.get_empty()
@@ -213,6 +214,30 @@ class TestAwsSpanMetricsProcessor(TestCase):
         self._validate_metrics_generated_for_http_status_code(599, self.ExpectedStatusMetric.FAULT)
         self._validate_metrics_generated_for_http_status_code(600, self.ExpectedStatusMetric.NEITHER)
 
+    def test_on_end_metrics_generation_with_stable_http_response_status_codes(self):
+        key: str = SpanAttributes.HTTP_RESPONSE_STATUS_CODE
+        self._validate_metrics_generated_for_http_status_code(None, self.ExpectedStatusMetric.NEITHER, key)
+        self._validate_metrics_generated_for_http_status_code(200, self.ExpectedStatusMetric.NEITHER, key)
+        self._validate_metrics_generated_for_http_status_code(399, self.ExpectedStatusMetric.NEITHER, key)
+        self._validate_metrics_generated_for_http_status_code(400, self.ExpectedStatusMetric.ERROR, key)
+        self._validate_metrics_generated_for_http_status_code(499, self.ExpectedStatusMetric.ERROR, key)
+        self._validate_metrics_generated_for_http_status_code(500, self.ExpectedStatusMetric.FAULT, key)
+        self._validate_metrics_generated_for_http_status_code(599, self.ExpectedStatusMetric.FAULT, key)
+        self._validate_metrics_generated_for_http_status_code(600, self.ExpectedStatusMetric.NEITHER, key)
+
+    def test_on_end_metrics_generation_http_dup_mode_prefers_legacy_status_code(self):
+        # With OTEL_SEMCONV_STABILITY_OPT_IN=http/dup both keys are emitted; the legacy http.status_code wins.
+        attributes: Attributes = {
+            SpanAttributes.HTTP_STATUS_CODE: 404,
+            SpanAttributes.HTTP_RESPONSE_STATUS_CODE: 500,
+        }
+        span: ReadableSpan = _build_readable_span_mock(attributes, SpanKind.PRODUCER)
+        metric_attributes_dict = _build_metric_attributes(_CONTAINS_ATTRIBUTES, span)
+
+        self._configure_mock_for_on_end(span, metric_attributes_dict)
+        self.aws_span_metrics_processor.on_end(span)
+        self._valid_metrics(metric_attributes_dict, self.ExpectedStatusMetric.ERROR)
+
     def test_on_end_metrics_generation_with_status_data_error(self):
         # INVALID HTTP STATUS CODE
         self._validate_metrics_generated_for_status_data_error(None, self.ExpectedStatusMetric.FAULT)
@@ -306,9 +331,12 @@ class TestAwsSpanMetricsProcessor(TestCase):
         self._valid_metrics(metric_attributes_dict, expected_status_metric)
 
     def _validate_metrics_generated_for_http_status_code(
-        self, http_status_code, expected_status_metric: ExpectedStatusMetric
+        self,
+        http_status_code,
+        expected_status_metric: ExpectedStatusMetric,
+        status_code_key: str = SpanAttributes.HTTP_STATUS_CODE,
     ):
-        attributes: Attributes = {SpanAttributes.HTTP_STATUS_CODE: http_status_code}
+        attributes: Attributes = {status_code_key: http_status_code}
         span: ReadableSpan = _build_readable_span_mock(attributes, SpanKind.PRODUCER)
         metric_attributes_dict = _build_metric_attributes(_CONTAINS_ATTRIBUTES, span)
 

@@ -67,6 +67,17 @@ from opentelemetry.semconv._incubating.attributes.aws_attributes import (
     AWS_STEP_FUNCTIONS_STATE_MACHINE_ARN,
 )
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_MODEL
+from opentelemetry.semconv._incubating.attributes.messaging_attributes import MESSAGING_OPERATION_TYPE
+from opentelemetry.semconv.attributes.db_attributes import (
+    DB_NAMESPACE,
+    DB_OPERATION_NAME,
+    DB_QUERY_TEXT,
+    DB_SYSTEM_NAME,
+)
+from opentelemetry.semconv.attributes.http_attributes import HTTP_REQUEST_METHOD
+from opentelemetry.semconv.attributes.network_attributes import NETWORK_PEER_ADDRESS, NETWORK_PEER_PORT
+from opentelemetry.semconv.attributes.server_attributes import SERVER_ADDRESS, SERVER_PORT
+from opentelemetry.semconv.attributes.url_attributes import URL_FULL
 from opentelemetry.semconv.trace import MessagingOperationValues, SpanAttributes
 from opentelemetry.trace import SpanContext, SpanKind
 from opentelemetry.util.types import Attributes
@@ -2585,3 +2596,167 @@ class TestAwsMetricAttributeGenerator(TestUtil):
             expected_identifier="test-runtime-123",
             expected_cfn_primary_identifier="test-runtime-123",
         )
+
+    # Stable (new) semantic convention fallbacks. Legacy attribute names must keep winning when both are present
+    # (e.g. OTEL_SEMCONV_STABILITY_OPT_IN=http/dup or database/dup), so those spans keep producing the same values.
+    def _mock_attribute_dict(self, attributes: Dict[str, object]) -> None:
+        self._mock_attribute(list(attributes.keys()), list(attributes.values()))
+
+    def test_remote_service_from_stable_server_address(self):
+        self._mock_attribute_dict({SERVER_ADDRESS: "abc.com", SERVER_PORT: 8080})
+        self._validate_expected_remote_attributes("abc.com:8080", _UNKNOWN_REMOTE_OPERATION)
+        self._mock_attribute_dict({SERVER_ADDRESS: "abc.com"})
+        self._validate_expected_remote_attributes("abc.com", _UNKNOWN_REMOTE_OPERATION)
+
+    def test_remote_service_from_stable_network_peer_address(self):
+        self._mock_attribute_dict({NETWORK_PEER_ADDRESS: "10.0.0.1", NETWORK_PEER_PORT: 5432})
+        self._validate_expected_remote_attributes("10.0.0.1:5432", _UNKNOWN_REMOTE_OPERATION)
+        self._mock_attribute_dict({NETWORK_PEER_ADDRESS: "10.0.0.1"})
+        self._validate_expected_remote_attributes("10.0.0.1", _UNKNOWN_REMOTE_OPERATION)
+
+    def test_remote_service_priority_with_stable_attributes(self):
+        # server.address wins over network.peer.address and url.full
+        self._mock_attribute_dict(
+            {
+                SERVER_ADDRESS: "server.com",
+                SERVER_PORT: 443,
+                NETWORK_PEER_ADDRESS: "10.0.0.1",
+                NETWORK_PEER_PORT: 5432,
+                URL_FULL: "https://url.com:8443/users/1",
+            }
+        )
+        self._validate_expected_remote_attributes("server.com:443", "/users")
+        # network.peer.address wins over url.full
+        self._mock_attribute_dict(
+            {NETWORK_PEER_ADDRESS: "10.0.0.1", NETWORK_PEER_PORT: 5432, URL_FULL: "https://url.com/users/1"}
+        )
+        self._validate_expected_remote_attributes("10.0.0.1:5432", "/users")
+        # Legacy attributes win over all stable ones
+        for legacy in [
+            {SpanAttributes.NET_PEER_NAME: "legacy.com", SpanAttributes.NET_PEER_PORT: 80},
+            {SpanAttributes.NET_SOCK_PEER_ADDR: "legacy.com", SpanAttributes.NET_SOCK_PEER_PORT: 80},
+            {SpanAttributes.HTTP_URL: "http://legacy.com:80/legacy"},
+        ]:
+            self._mock_attribute_dict(
+                {
+                    **legacy,
+                    SERVER_ADDRESS: "server.com",
+                    SERVER_PORT: 443,
+                    NETWORK_PEER_ADDRESS: "10.0.0.1",
+                    URL_FULL: "https://url.com/stable",
+                }
+            )
+            expected_operation = "/legacy" if SpanAttributes.HTTP_URL in legacy else "/stable"
+            self._validate_expected_remote_attributes("legacy.com:80", expected_operation)
+
+    def test_remote_service_and_operation_from_stable_url_full_and_method(self):
+        self._mock_attribute_dict({URL_FULL: "https://www.example.com:8443/users/123", HTTP_REQUEST_METHOD: "GET"})
+        self._validate_expected_remote_attributes("www.example.com:8443", "GET /users")
+        self._mock_attribute_dict({URL_FULL: "https://www.example.com", HTTP_REQUEST_METHOD: "POST"})
+        self._validate_expected_remote_attributes("www.example.com", "POST /")
+        self._mock_attribute_dict({URL_FULL: "invalid_url"})
+        self._validate_expected_remote_attributes(_UNKNOWN_REMOTE_SERVICE, "/")
+
+    def test_remote_service_and_operation_http_dup_mode_prefers_legacy(self):
+        self._mock_attribute_dict(
+            {
+                SpanAttributes.HTTP_URL: "http://legacy.com/legacy/1",
+                SpanAttributes.HTTP_METHOD: "GET",
+                URL_FULL: "https://stable.com:8443/stable/1",
+                HTTP_REQUEST_METHOD: "POST",
+                SERVER_ADDRESS: "stable.com",
+                SERVER_PORT: 8443,
+            }
+        )
+        self._validate_expected_remote_attributes("legacy.com", "GET /legacy")
+
+    def test_db_span_with_stable_attributes(self):
+        self._mock_attribute_dict({DB_SYSTEM_NAME: "postgresql", DB_OPERATION_NAME: "SELECT"})
+        self._validate_expected_remote_attributes("postgresql", "SELECT")
+        self._mock_attribute_dict({DB_SYSTEM_NAME: "postgresql", DB_QUERY_TEXT: "  insert into users values (1)"})
+        self._validate_expected_remote_attributes("postgresql", "INSERT INTO")
+        # db.query.text alone marks the span as a DB span
+        self._mock_attribute_dict({DB_QUERY_TEXT: "DELETE FROM users"})
+        self._validate_expected_remote_attributes(_UNKNOWN_REMOTE_SERVICE, "DELETE")
+
+    def test_db_span_database_dup_mode_prefers_legacy(self):
+        self._mock_attribute_dict(
+            {
+                SpanAttributes.DB_SYSTEM: "mssql",
+                DB_SYSTEM_NAME: "microsoft.sql_server",
+                SpanAttributes.DB_OPERATION: "legacy_operation",
+                DB_OPERATION_NAME: "stable_operation",
+            }
+        )
+        self._validate_expected_remote_attributes("mssql", "legacy_operation")
+        # A legacy db.statement is still parsed before the stable db.operation.name / db.query.text are used.
+        self._mock_attribute_dict(
+            {
+                SpanAttributes.DB_SYSTEM: "mssql",
+                DB_SYSTEM_NAME: "microsoft.sql_server",
+                SpanAttributes.DB_STATEMENT: "SELECT * FROM users",
+                DB_OPERATION_NAME: "stable_operation",
+                DB_QUERY_TEXT: "UPDATE users SET a = 1",
+            }
+        )
+        self._validate_expected_remote_attributes("mssql", "SELECT")
+
+    def test_db_connection_with_stable_attributes(self):
+        self._mock_attribute_dict(
+            {DB_SYSTEM_NAME: "postgresql", DB_NAMESPACE: "orders", SERVER_ADDRESS: "abc.com", SERVER_PORT: 5432}
+        )
+        self._validate_remote_resource_attributes("DB::Connection", "orders|abc.com|5432")
+        self._mock_attribute_dict(
+            {DB_SYSTEM_NAME: "postgresql", NETWORK_PEER_ADDRESS: "10.0.0.1", NETWORK_PEER_PORT: 5432}
+        )
+        self._validate_remote_resource_attributes("DB::Connection", "10.0.0.1|5432")
+        # network.peer.address is only used after the existing address options
+        self._mock_attribute_dict(
+            {
+                SpanAttributes.DB_SYSTEM: "postgresql",
+                SpanAttributes.DB_CONNECTION_STRING: "postgresql://conn.com:5433/orders",
+                NETWORK_PEER_ADDRESS: "10.0.0.1",
+                NETWORK_PEER_PORT: 5432,
+            }
+        )
+        self._validate_remote_resource_attributes("DB::Connection", "conn.com|5433")
+        # database/dup: db.name wins over db.namespace
+        self._mock_attribute_dict(
+            {
+                SpanAttributes.DB_SYSTEM: "postgresql",
+                SpanAttributes.DB_NAME: "legacy_db",
+                DB_NAMESPACE: "stable_db",
+                SERVER_ADDRESS: "abc.com",
+            }
+        )
+        self._validate_remote_resource_attributes("DB::Connection", "legacy_db|abc.com")
+
+    def test_messaging_span_with_stable_operation_type(self):
+        self._mock_attribute_dict({SpanAttributes.MESSAGING_SYSTEM: "kafka", MESSAGING_OPERATION_TYPE: "send"})
+        self._validate_expected_remote_attributes("kafka", "send")
+        self._mock_attribute_dict({MESSAGING_OPERATION_TYPE: "send"})
+        self._validate_expected_remote_attributes(_UNKNOWN_REMOTE_SERVICE, "send")
+        # messaging.operation wins over messaging.operation.type
+        self._mock_attribute_dict(
+            {
+                SpanAttributes.MESSAGING_SYSTEM: "kafka",
+                SpanAttributes.MESSAGING_OPERATION: "publish",
+                MESSAGING_OPERATION_TYPE: "send",
+            }
+        )
+        self._validate_expected_remote_attributes("kafka", "publish")
+
+    def test_no_metric_when_consumer_process_with_consumer_parent_stable_operation_type(self):
+        # Mirrors test_no_metric_when_consumer_process_with_consumer_parent, using messaging.operation.type
+        self._mock_attribute(
+            [AWS_CONSUMER_PARENT_SPAN_KIND, MESSAGING_OPERATION_TYPE],
+            [SpanKind.CONSUMER, MessagingOperationValues.PROCESS],
+        )
+        self.span_mock.kind = SpanKind.CONSUMER
+
+        attribute_map: {str: Attributes} = _GENERATOR.generate_metric_attributes_dict_from_span(
+            self.span_mock, self.resource
+        )
+
+        self.assertIsNone(attribute_map.get(SERVICE_METRIC))
+        self.assertIsNone(attribute_map.get(DEPENDENCY_METRIC))

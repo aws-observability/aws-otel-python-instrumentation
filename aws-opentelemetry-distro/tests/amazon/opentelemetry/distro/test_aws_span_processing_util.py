@@ -11,10 +11,13 @@ from amazon.opentelemetry.distro._aws_span_processing_util import (
     MAX_KEYWORD_LENGTH,
     _get_dialect_keywords,
     extract_api_path_value,
+    get_attribute_with_fallback,
     get_egress_operation,
     get_ingress_operation,
+    get_key_with_fallback,
     is_aws_sdk_span,
     is_consumer_process_span,
+    is_db_span,
     is_key_present,
     is_local_root,
     should_generate_dependency_metric_attributes,
@@ -23,6 +26,8 @@ from amazon.opentelemetry.distro._aws_span_processing_util import (
 )
 from opentelemetry.sdk.trace import Span, SpanContext
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope
+from opentelemetry.semconv._incubating.attributes.messaging_attributes import MESSAGING_OPERATION_TYPE
+from opentelemetry.semconv.attributes.db_attributes import DB_OPERATION_NAME, DB_QUERY_TEXT, DB_SYSTEM_NAME
 from opentelemetry.semconv.trace import MessagingOperationValues, SpanAttributes
 from opentelemetry.trace import SpanKind
 from opentelemetry.util.types import Attributes
@@ -226,6 +231,41 @@ class TestAwsSpanProcessingUtil(TestCase):
         self.attributes_mock.get.return_value = None
         self.assertFalse(is_key_present(self.span_data_mock, "HTTP_TARGET"))
 
+    def _mock_attributes(self, attributes: dict) -> None:
+        self.attributes_mock.get.side_effect = attributes.get
+
+    def test_get_key_and_attribute_with_fallback(self):
+        self._mock_attributes({"new.key": "new"})
+        self.assertEqual(get_key_with_fallback(self.span_data_mock, "old.key", "new.key"), "new.key")
+        self.assertEqual(get_attribute_with_fallback(self.span_data_mock, "old.key", "new.key"), "new")
+
+        # First present key wins, even when a later key also has a value
+        self._mock_attributes({"old.key": "old", "new.key": "new"})
+        self.assertEqual(get_key_with_fallback(self.span_data_mock, "old.key", "new.key"), "old.key")
+        self.assertEqual(get_attribute_with_fallback(self.span_data_mock, "old.key", "new.key"), "old")
+
+        # Falsy but present values still count as present
+        self._mock_attributes({"old.key": 0, "new.key": 500})
+        self.assertEqual(get_attribute_with_fallback(self.span_data_mock, "old.key", "new.key"), 0)
+
+        self._mock_attributes({})
+        self.assertIsNone(get_key_with_fallback(self.span_data_mock, "old.key", "new.key"))
+        self.assertIsNone(get_attribute_with_fallback(self.span_data_mock, "old.key", "new.key"))
+
+    def test_is_db_span(self):
+        self._mock_attributes({})
+        self.assertFalse(is_db_span(self.span_data_mock))
+        for key in [
+            SpanAttributes.DB_SYSTEM,
+            SpanAttributes.DB_OPERATION,
+            SpanAttributes.DB_STATEMENT,
+            DB_SYSTEM_NAME,
+            DB_OPERATION_NAME,
+            DB_QUERY_TEXT,
+        ]:
+            self._mock_attributes({key: "value"})
+            self.assertTrue(is_db_span(self.span_data_mock), key)
+
     def test_is_aws_span_true(self):
         def attributes_get_side_effect(key):
             if key == SpanAttributes.RPC_SYSTEM:
@@ -381,6 +421,21 @@ class TestAwsSpanProcessingUtil(TestCase):
         self.span_data_mock.kind = SpanKind.CONSUMER
 
         self.assertTrue(is_consumer_process_span(self.span_data_mock))
+
+    def test_is_consumer_process_span_true_with_stable_operation_type(self):
+        self._mock_attributes({MESSAGING_OPERATION_TYPE: MessagingOperationValues.PROCESS})
+        self.span_data_mock.kind = SpanKind.CONSUMER
+        self.assertTrue(is_consumer_process_span(self.span_data_mock))
+
+    def test_is_consumer_process_span_prefers_legacy_operation(self):
+        self._mock_attributes(
+            {
+                SpanAttributes.MESSAGING_OPERATION: MessagingOperationValues.RECEIVE,
+                MESSAGING_OPERATION_TYPE: MessagingOperationValues.PROCESS,
+            }
+        )
+        self.span_data_mock.kind = SpanKind.CONSUMER
+        self.assertFalse(is_consumer_process_span(self.span_data_mock))
 
     # check that boto3 SQS spans metrics are suppressed
     def test_no_metric_attributes_for_boto3sqs_producer_span(self):

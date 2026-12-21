@@ -29,6 +29,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 from opentelemetry.semconv._incubating.attributes.http_attributes import HTTP_STATUS_CODE
+from opentelemetry.semconv.attributes.http_attributes import HTTP_RESPONSE_STATUS_CODE
 from opentelemetry.trace import TraceState
 
 SERVICE_NAME = "my_service"
@@ -729,6 +730,62 @@ class TestRuleCache(TestCase):
         readable_span_mock.context.trace_id = 1
         rule_cache.adapt_sampling(readable_span_mock, stubbed_consumer)
         self.assertEqual(export_counter, 1)
+
+    def test_record_errors_with_stable_http_response_status_code(self):
+        rule = _SamplingRule(
+            Attributes={},
+            FixedRate=0.0,
+            HTTPMethod="*",
+            Host="*",
+            Priority=4,
+            ReservoirSize=0,
+            ResourceARN="*",
+            RuleName="default-rule",
+            ServiceName="*",
+            ServiceType="*",
+            URLPath="*",
+            Version=1,
+        )
+        config = _AWSXRayAdaptiveSamplingConfig(
+            version=1.0,
+            anomaly_capture_limit=_AnomalyCaptureLimit(anomaly_traces_per_second=10),
+            anomaly_conditions=[_AnomalyConditions(error_code_regex="^500$", usage=_UsageType.ANOMALY_TRACE_CAPTURE)],
+        )
+
+        mock_clock = MockClock()
+        rule_cache = _RuleCache(Resource.get_empty(), None, CLIENT_ID, mock_clock, Lock())
+        rule_cache.set_adaptive_sampling_config(config)
+        rule_cache.update_sampling_rules([rule])
+
+        readable_span_mock: ReadableSpan = MagicMock()
+        readable_span_mock.context.trace_state = TraceState()
+        readable_span_mock.context.trace_flags.sampled = False
+        readable_span_mock.context.is_remote = False
+        readable_span_mock.parent.is_valid = False
+
+        export_counter = 0
+
+        def stubbed_consumer(x: ReadableSpan) -> None:
+            nonlocal export_counter
+            export_counter += 1
+
+        mock_clock.add_time(seconds=1)
+        # Only the stable http.response.status_code is present: it is used for anomaly detection
+        readable_span_mock.attributes = {HTTP_RESPONSE_STATUS_CODE: 500, AWS_LOCAL_OPERATION: "GET /api1"}
+        readable_span_mock.context.trace_id = 1
+        rule_cache.adapt_sampling(readable_span_mock, stubbed_consumer)
+        self.assertEqual(export_counter, 1)
+        export_counter = 0
+
+        # http/dup: both keys present, the legacy http.status_code wins
+        readable_span_mock.attributes = {
+            HTTP_STATUS_CODE: 200,
+            HTTP_RESPONSE_STATUS_CODE: 500,
+            AWS_LOCAL_OPERATION: "GET /api1",
+        }
+        readable_span_mock.context.trace_id = 2
+        rule_cache.adapt_sampling(readable_span_mock, stubbed_consumer)
+        self.assertEqual(export_counter, 0)
 
     def test_set_adaptive_sampling_config(self):
         with patch("amazon.opentelemetry.distro.sampler._rule_cache._logger") as mock_logger:
