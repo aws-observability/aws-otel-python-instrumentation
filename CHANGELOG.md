@@ -15,7 +15,7 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
   features can be turned on later. Existing behavior is unchanged: ADOT turns the plugin's GenAI features off by
   default (`CW_PLUGIN_GENAI_ENABLED=false`; set it to `true` to turn them on) and disables its `span_metrics`
   instrumentor, which duplicates Application Signals metrics.
-  ([#TBD](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/TBD))
+  ([#1014](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1014))
 - fix: Application Signals now falls back to the stable OpenTelemetry semantic convention attributes when the legacy
   ones are absent: `server.address`/`server.port`, `network.peer.address`/`network.peer.port` and `url.full` for
   RemoteService, `url.full` and `http.request.method` for RemoteOperation, `http.response.status_code` for
