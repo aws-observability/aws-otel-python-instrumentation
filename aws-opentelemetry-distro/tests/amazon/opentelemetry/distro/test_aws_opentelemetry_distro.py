@@ -12,6 +12,7 @@ from amazon.opentelemetry.distro.aws_opentelemetry_configurator import APPLICATI
 from amazon.opentelemetry.distro.aws_opentelemetry_distro import (
     AWS_AGENTIC_INSTRUMENTATION,
     AWS_GENAI_INSTRUMENTATION,
+    CW_PLUGIN_GENAI_ENABLED,
     AwsOpenTelemetryDistro,
 )
 from opentelemetry import propagate
@@ -65,6 +66,7 @@ class TestAwsOpenTelemetryDistro(TestCase):
             AWS_AGENTIC_INSTRUMENTATION,
             "CREWAI_DISABLE_TELEMETRY",
             "AWS_EXECUTION_ENV",
+            CW_PLUGIN_GENAI_ENABLED,
         ]
 
         # First, save all current values
@@ -476,7 +478,7 @@ class TestAwsOpenTelemetryDistro(TestCase):
 
         # Verify that django is appended to existing disabled instrumentations
         disabled_instrumentations = os.environ.get(OTEL_PYTHON_DISABLED_INSTRUMENTATIONS, "")
-        self.assertEqual("flask,fastapi,django", disabled_instrumentations)
+        self.assertEqual("flask,fastapi,django,span_metrics", disabled_instrumentations)
 
         mock_is_installed.assert_called_once_with("django")
 
@@ -484,15 +486,15 @@ class TestAwsOpenTelemetryDistro(TestCase):
     @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.apply_instrumentation_patches")
     @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.OpenTelemetryDistro._configure")
     def test_django_not_installed_no_effect(self, mock_super_configure, mock_apply_patches, mock_is_installed):
-        """Test that when Django is not installed, no changes are made to disabled instrumentations"""
+        """Test that when Django is not installed, django is not added to disabled instrumentations"""
         mock_is_installed.return_value = False
 
         distro = AwsOpenTelemetryDistro()
         distro._configure()
 
-        # Verify that OTEL_PYTHON_DISABLED_INSTRUMENTATIONS is not affected
+        # Only the CloudWatch plugin's span metrics instrumentor is disabled
         disabled_instrumentations = os.environ.get(OTEL_PYTHON_DISABLED_INSTRUMENTATIONS, "")
-        self.assertEqual("", disabled_instrumentations)
+        self.assertEqual("span_metrics", disabled_instrumentations)
 
         mock_is_installed.assert_called_once_with("django")
 
@@ -512,7 +514,7 @@ class TestAwsOpenTelemetryDistro(TestCase):
 
         # Verify that django is NOT added to disabled instrumentations
         disabled_instrumentations = os.environ.get(OTEL_PYTHON_DISABLED_INSTRUMENTATIONS, "")
-        self.assertEqual("flask,fastapi", disabled_instrumentations)
+        self.assertEqual("flask,fastapi,span_metrics", disabled_instrumentations)
         self.assertNotIn("django", disabled_instrumentations)
 
         mock_is_installed.assert_called_once_with("django")
@@ -535,6 +537,81 @@ class TestAwsOpenTelemetryDistro(TestCase):
         self.assertIn("django", disabled_instrumentations)
 
         mock_is_installed.assert_called_once_with("django")
+
+    # CloudWatch plugin defaults
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.is_installed", return_value=False)
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.apply_instrumentation_patches")
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.OpenTelemetryDistro._configure")
+    def test_cloudwatch_plugin_features_disabled_by_default(self, mock_super_configure, mock_apply_patches, _):
+        # With or without Application Signals: either way the plugin's features would change existing behavior.
+        for value in ("true", "false"):
+            with self.subTest(application_signals=value):
+                os.environ.pop(OTEL_PYTHON_DISABLED_INSTRUMENTATIONS, None)
+                os.environ.pop(CW_PLUGIN_GENAI_ENABLED, None)
+                os.environ[APPLICATION_SIGNALS_ENABLED_CONFIG] = value
+                AwsOpenTelemetryDistro()._configure()
+                self.assertEqual(os.environ.get(CW_PLUGIN_GENAI_ENABLED), "false")
+                self.assertEqual(os.environ.get(OTEL_PYTHON_DISABLED_INSTRUMENTATIONS), "span_metrics")
+
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.is_installed", return_value=False)
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.apply_instrumentation_patches")
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.OpenTelemetryDistro._configure")
+    def test_cloudwatch_plugin_genai_keeps_user_value(self, mock_super_configure, mock_apply_patches, _):
+        for value in ("true", "false", "TRUE", ""):
+            with self.subTest(value=value):
+                os.environ[CW_PLUGIN_GENAI_ENABLED] = value
+                AwsOpenTelemetryDistro()._configure()
+                self.assertEqual(os.environ.get(CW_PLUGIN_GENAI_ENABLED), value)
+
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.is_installed", return_value=False)
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.apply_instrumentation_patches")
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.OpenTelemetryDistro._configure")
+    def test_cloudwatch_plugin_span_metrics_disabled_once(self, mock_super_configure, mock_apply_patches, _):
+        cases = {
+            None: "span_metrics",
+            "": "span_metrics",
+            ",": "span_metrics",
+            "flask": "flask,span_metrics",
+            "flask, fastapi,": "flask,fastapi,span_metrics",
+            "span_metrics": "span_metrics",
+            "flask,span_metrics": "flask,span_metrics",
+            " span_metrics ,flask": "span_metrics,flask",
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                os.environ.pop(OTEL_PYTHON_DISABLED_INSTRUMENTATIONS, None)
+                if value is not None:
+                    os.environ[OTEL_PYTHON_DISABLED_INSTRUMENTATIONS] = value
+                AwsOpenTelemetryDistro()._configure()
+                self.assertEqual(os.environ.get(OTEL_PYTHON_DISABLED_INSTRUMENTATIONS), expected)
+
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.is_installed", return_value=True)
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.apply_instrumentation_patches")
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.OpenTelemetryDistro._configure")
+    def test_cloudwatch_plugin_span_metrics_and_django_both_disabled(self, mock_super_configure, mock_apply_patches, _):
+        cases = {
+            None: "django,span_metrics",
+            "": "django,span_metrics",
+            "flask": "flask,django,span_metrics",
+            "django,span_metrics": "django,span_metrics",
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                os.environ.pop(OTEL_PYTHON_DISABLED_INSTRUMENTATIONS, None)
+                if value is not None:
+                    os.environ[OTEL_PYTHON_DISABLED_INSTRUMENTATIONS] = value
+                AwsOpenTelemetryDistro()._configure()
+                self.assertEqual(os.environ.get(OTEL_PYTHON_DISABLED_INSTRUMENTATIONS), expected)
+
+    def test_cloudwatch_plugin_span_metrics_added_to_agent_observability_defaults(self):
+        self._configure_with_agent_observability()
+        disabled = os.environ.get(OTEL_PYTHON_DISABLED_INSTRUMENTATIONS, "").split(",")
+        # The agent observability defaults still apply, and span_metrics comes once, at the end.
+        self.assertIn("system_metrics", disabled)
+        self.assertIn("jinja2", disabled)
+        self.assertEqual(disabled.count("span_metrics"), 1)
+        self.assertEqual(disabled[-1], "span_metrics")
+        self.assertEqual(os.environ.get(CW_PLUGIN_GENAI_ENABLED), "false")
 
     @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.get_aws_region")
     @patch("amazon.opentelemetry.distro.aws_opentelemetry_distro.is_agent_observability_enabled")

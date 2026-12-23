@@ -123,6 +123,16 @@ AWS_GENAI_INSTRUMENTATION = "AWS_GENAI_INSTRUMENTATION"
 # Legacy: use AWS_GENAI_INSTRUMENTATION.
 AWS_AGENTIC_INSTRUMENTATION = "AWS_AGENTIC_INSTRUMENTATION"
 
+# The CloudWatch plugin (cloudwatch-plugin-otel) ships with ADOT, but its features overlap with ADOT's own, so ADOT
+# turns them off by default and existing behavior is unchanged:
+# - GenAI: ADOT has its own GenAI instrumentation (LangChain, LlamaIndex, OpenAI Agents, CrewAI, MCP). With the
+#   plugin's GenAI features on as well, LangChain applications get two sets of spans. The plugin's kill switch defaults
+#   to "false" under ADOT; set CW_PLUGIN_GENAI_ENABLED=true to turn it back on.
+# - Span metrics: the plugin's span_metrics instrumentor derives metrics from every span and wraps the root sampler so
+#   that dropped spans are still recorded, which duplicates Application Signals metrics.
+CW_PLUGIN_GENAI_ENABLED = "CW_PLUGIN_GENAI_ENABLED"
+CW_PLUGIN_SPAN_METRICS_INSTRUMENTOR = "span_metrics"
+
 # Maps third-party instrumentor entry point names to their AWS native equivalents.
 # Used for mutual exclusion: only one side instruments each library at a time.
 _THIRDPARTY_TO_AWS_NATIVE = {
@@ -133,6 +143,16 @@ _THIRDPARTY_TO_AWS_NATIVE = {
     "mcp": "aws_mcp",
     "openai_agents": "aws_openai_agents",
 }
+
+
+def _disable_instrumentation(name: str) -> None:
+    """Adds ``name`` to OTEL_PYTHON_DISABLED_INSTRUMENTATIONS, keeping what is already there, once and without empty
+    entries."""
+    disabled = [entry.strip() for entry in os.getenv(OTEL_PYTHON_DISABLED_INSTRUMENTATIONS, "").split(",")]
+    disabled = [entry for entry in disabled if entry]
+    if name not in disabled:
+        disabled.append(name)
+    os.environ[OTEL_PYTHON_DISABLED_INSTRUMENTATIONS] = ",".join(disabled)
 
 
 class AwsOpenTelemetryDistro(OpenTelemetryDistro):
@@ -180,8 +200,7 @@ class AwsOpenTelemetryDistro(OpenTelemetryDistro):
             # Django instrumentation is allowed when DJANGO_SETTINGS_MODULE is set
             if not os.getenv("DJANGO_SETTINGS_MODULE"):
                 # DJANGO_SETTINGS_MODULE is not set, disable Django instrumentation
-                disabled_instrumentations = os.getenv(OTEL_PYTHON_DISABLED_INSTRUMENTATIONS, "")
-                os.environ[OTEL_PYTHON_DISABLED_INSTRUMENTATIONS] = disabled_instrumentations + ",django"
+                _disable_instrumentation("django")
                 _logger.warning(
                     "Django is installed but DJANGO_SETTINGS_MODULE is not set. Disabling django instrumentation."
                 )
@@ -245,6 +264,16 @@ class AwsOpenTelemetryDistro(OpenTelemetryDistro):
             os.environ.setdefault(APPLICATION_SIGNALS_ENABLED_CONFIG, "false")
             os.environ.setdefault(OTEL_METRICS_ADD_APPLICATION_SIGNALS_DIMENSIONS, "false")
             os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
+
+        # The CloudWatch plugin's own features, off by default under ADOT (see CW_PLUGIN_GENAI_ENABLED above). A value
+        # the user set wins.
+        os.environ.setdefault(CW_PLUGIN_GENAI_ENABLED, "false")
+        # The plugin has no switch of its own for span metrics yet, so disabling its instrumentor is the only lever;
+        # replace this with that switch once the plugin has one. This applies whether or not Application Signals is
+        # enabled: without Application Signals, the instrumentor would still change sampling (dropped spans become
+        # recorded) and export new metrics, which is a behavior change for existing ADOT users. Appended after the
+        # agent observability defaults above, which only apply when the variable is unset.
+        _disable_instrumentation(CW_PLUGIN_SPAN_METRICS_INSTRUMENTOR)
 
         super(AwsOpenTelemetryDistro, self)._configure()
 
