@@ -82,6 +82,23 @@ def test_rewrites_the_payloads_imports_to_the_private_copies(tmp_path):
     )
 
 
+def test_keeps_the_cloudwatch_plugin_at_the_payload_root_with_the_opentelemetry_group(tmp_path):
+    # The OpenTelemetry loader finds its entry points by its .dist-info, and it runs on the payload's SDK; its general
+    # imports go to the private copies like the rest of the group's.
+    plugin = {"plugins/opentelemetry/cloudwatch/__init__.py": "import urllib3\n"}
+    root = _payload_with(tmp_path, URLLIB3, ("cloudwatch_plugin_otel-0.1.1", "cloudwatch-plugin-otel", "0.1.1", plugin))
+    result = _build(root)
+    assert result.returncode == 0, result.stderr
+    assert (root / "cloudwatch_plugin_otel-0.1.1.dist-info" / "RECORD").is_file()
+    assert (root / "plugins" / "opentelemetry" / "cloudwatch" / "__init__.py").read_text() == (
+        "from _adot_private import urllib3\n"
+    )
+    assert not (root / "deps" / "plugins").exists()
+    assert not (root / "_adot_private" / "plugins").exists()
+    manifest = (root / ("cp3" + str(sys.version_info[1])) / "all-dependencies.txt").read_text().splitlines()
+    assert "cloudwatch-plugin-otel==0.1.1" in manifest
+
+
 def test_an_instrumentation_keeps_importing_the_library_it_instruments(tmp_path):
     # It must patch the application's urllib3; its other general imports go to the private copies.
     instrumentation = {

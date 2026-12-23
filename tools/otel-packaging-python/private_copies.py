@@ -9,12 +9,12 @@ loaded twice under the same name: either the application runs on our copy, or ou
 script gives our SDK copies under another name, so that each side runs on its own versions:
 
 <payload>/_adot_private/
-    A copy of every general library (any distribution that is not OpenTelemetry's or the ADOT distro's, except those in
-    SHARED_WITH_APPLICATION), imported as _adot_private.<name>. The imports of every Python file at the payload root
-    (the OpenTelemetry group, the ADOT distro, the bootstrap) and of the copies themselves are rewritten to these
-    names, except where an instrumentation imports the library it instruments, which must stay the application's.
-    The copies have no .dist-info, so importlib.metadata and the instrumentations' version checks see only the
-    application's distributions.
+    A copy of every general library (any distribution outside the OpenTelemetry group, opentelemetry-* and
+    OPENTELEMETRY_GROUP, except those in SHARED_WITH_APPLICATION), imported as _adot_private.<name>. The imports of
+    every Python file at the payload root (the OpenTelemetry group, the ADOT distro, the bootstrap) and of the copies
+    themselves are rewritten to these names, except where an instrumentation imports the library it instruments,
+    which must stay the application's. The copies have no .dist-info, so importlib.metadata and the instrumentations'
+    version checks see only the application's distributions.
 <payload>/deps/
     The original distributions, unmodified, with their .dist-info. The bootstrap puts this directory at the end of
     sys.path, behind the application's packages: an application that ships a library keeps its own, and one that
@@ -154,8 +154,14 @@ def normalized(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+# Distributions outside opentelemetry-* that belong to the OpenTelemetry group: the ADOT distro, and the CloudWatch
+# plugin it depends on, an OpenTelemetry instrumentation plugin that must run on the payload's OpenTelemetry packages
+# and whose entry points the OpenTelemetry loader must find at the payload root.
+OPENTELEMETRY_GROUP = {"aws-opentelemetry-distro", "cloudwatch-plugin-otel"}
+
+
 def _group(name):
-    if name.startswith("opentelemetry-") or name == "aws-opentelemetry-distro":
+    if name.startswith("opentelemetry-") or name in OPENTELEMETRY_GROUP:
         return "otel"
     return "shared" if name in SHARED_WITH_APPLICATION else "private"
 

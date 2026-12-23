@@ -11,6 +11,11 @@ For any change that affects end users of this package, please add an entry under
 If your change does not need a CHANGELOG entry, add the "skip changelog" label to your PR.
 
 ## Unreleased
+- feat: `aws-opentelemetry-distro` now depends on the CloudWatch plugin (`cloudwatch-plugin-otel`), so that its
+  features can be turned on later. Existing behavior is unchanged: ADOT turns the plugin's GenAI features off by
+  default (`CW_PLUGIN_GENAI_ENABLED=false`; set it to `true` to turn them on) and disables its `span_metrics`
+  instrumentor, which duplicates Application Signals metrics.
+  ([#1014](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1014))
 - fix: Application Signals now falls back to the stable OpenTelemetry semantic convention attributes when the legacy
   ones are absent: `server.address`/`server.port`, `network.peer.address`/`network.peer.port` and `url.full` for
   RemoteService, `url.full` and `http.request.method` for RemoteOperation, `http.response.status_code` for

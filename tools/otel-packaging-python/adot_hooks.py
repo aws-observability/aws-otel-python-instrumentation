@@ -751,7 +751,7 @@ def _join_new_threads(snapshot, budget_seconds=2.0):
 
 # Variables the ADOT distro sets during initialization whose names do not start with OTEL_. Every variable it sets must
 # be OTEL_* or listed here (tests/test_adot_hooks.py checks the distro's source).
-OUR_OTHER_VARIABLES = ("IS_WSGI_MASTER_PROCESS_ALREADY_SEEN", "CREWAI_DISABLE_TELEMETRY")
+OUR_OTHER_VARIABLES = ("IS_WSGI_MASTER_PROCESS_ALREADY_SEEN", "CREWAI_DISABLE_TELEMETRY", "CW_PLUGIN_GENAI_ENABLED")
 
 
 def _restore_logging(snapshot, module_names):
