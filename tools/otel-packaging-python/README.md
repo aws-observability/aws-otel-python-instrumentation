@@ -30,9 +30,10 @@ applications that pin urllib3 1.26), or our SDK ran on the application's (which 
 application's certifi bundle, and turned the SDK off on an old typing_extensions). `build.sh` separates the payload
 `pip install --target` produces, by each distribution's `RECORD`, so that each side runs on its own versions:
 
-- The **OpenTelemetry group** (`opentelemetry-*` and `aws-opentelemetry-distro`) stays at the payload root, which the
-  operator puts on `PYTHONPATH` ahead of the application's site-packages. The SDK needs the API version it was built
-  with, and the API promises backward compatibility, so the application's own OpenTelemetry code runs on ours.
+- The **OpenTelemetry group** (`opentelemetry-*`, `aws-opentelemetry-distro` and the `cloudwatch-plugin-otel` it
+  depends on) stays at the payload root, which the operator puts on `PYTHONPATH` ahead of the application's
+  site-packages. The SDK needs the API version it was built with, and the API promises backward compatibility, so the
+  application's own OpenTelemetry code runs on ours.
 - **General libraries** (urllib3, requests, certifi, wrapt, typing_extensions, ...) get a private copy in
   `<payload>/_adot_private/` (`private_copies.py`). Every Python file at the payload root, the bootstrap, and the copies
   themselves import `_adot_private.<name>` instead of `<name>`, so our SDK always runs on the versions it was built and

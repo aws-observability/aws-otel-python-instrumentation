@@ -13,7 +13,8 @@
 #   <payload>/_adot_hooks.py
 #       adot_hooks.py, which patch 0005 calls: the skip record, and the teardown after a failed initialization.
 #   <payload>/_adot_private/
-#       Private copies of the general libraries (every distribution that is not OpenTelemetry's or the ADOT distro's),
+#       Private copies of the general libraries (every distribution outside the OpenTelemetry group: opentelemetry-*,
+#       the ADOT distro and the CloudWatch plugin),
 #       which the payload's Python files import instead of the public names (private_copies.py).
 #   <payload>/deps/
 #       The general libraries' original distributions, which the bootstrap puts behind the application's
