@@ -11,6 +11,10 @@ For any change that affects end users of this package, please add an entry under
 If your change does not need a CHANGELOG entry, add the "skip changelog" label to your PR.
 
 ## Unreleased
+- fix(botocore): AWS SDK calls now propagate the active span in the `X-Amzn-Trace-Id` header when the request
+  already has one, such as the trace header botocore adds in AWS Lambda. Root, Parent and Sampled come from the
+  active span; all other fields, including `Lineage`, are kept unchanged.
+  ([#PR_NUMBER](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/PR_NUMBER))
 - fix: Application Signals now falls back to the stable OpenTelemetry semantic convention attributes when the legacy
   ones are absent: `server.address`/`server.port`, `network.peer.address`/`network.peer.port` and `url.full` for
   RemoteService, `url.full` and `http.request.method` for RemoteOperation, `http.response.status_code` for
