@@ -5,9 +5,9 @@ import re
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, TypedDict
 
-from opentelemetry._logs import LogRecord, SeverityNumber
+from amazon.opentelemetry.distro._otel_compat.api import LogRecord, SeverityNumber
+from amazon.opentelemetry.distro._otel_compat.sdk import LoggerProvider
 from opentelemetry.attributes import BoundedAttributes
-from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk.trace import Event as SpanEvent
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import NonRecordingSpan

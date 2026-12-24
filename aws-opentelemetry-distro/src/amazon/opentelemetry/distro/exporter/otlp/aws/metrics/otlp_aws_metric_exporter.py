@@ -6,6 +6,7 @@ from typing import Dict, Optional
 
 from botocore.session import Session
 
+from amazon.opentelemetry.distro._otel_compat.otlp import _resolve_endpoint
 from amazon.opentelemetry.distro.exporter.otlp.aws.common._aws_http_headers import _OTLP_AWS_HTTP_HEADERS
 from amazon.opentelemetry.distro.exporter.otlp.aws.common.aws_auth_session import AwsAuthSession
 from amazon.opentelemetry.distro.exporter.otlp.aws.environment_variables import (
@@ -13,7 +14,6 @@ from amazon.opentelemetry.distro.exporter.otlp.aws.environment_variables import 
     AWS_METRICS_EXPORTER_SERVICE,
 )
 from opentelemetry.exporter.otlp.proto.http import Compression
-from opentelemetry.exporter.otlp.proto.http._common import _resolve_endpoint
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import DEFAULT_METRICS_EXPORT_PATH, OTLPMetricExporter
 from opentelemetry.sdk.environment_variables import OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
 from opentelemetry.sdk.metrics.export import AggregationTemporality

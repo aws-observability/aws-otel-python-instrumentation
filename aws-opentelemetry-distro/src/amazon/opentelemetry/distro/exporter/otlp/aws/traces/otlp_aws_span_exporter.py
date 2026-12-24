@@ -7,6 +7,9 @@ from typing import Dict, Optional, Sequence
 
 from botocore.session import Session
 
+from amazon.opentelemetry.distro._otel_compat.api import get_logger_provider
+from amazon.opentelemetry.distro._otel_compat.otlp import _resolve_endpoint
+from amazon.opentelemetry.distro._otel_compat.sdk import LoggerProvider
 from amazon.opentelemetry.distro._utils import is_agent_observability_enabled, is_genai_content_extraction_opted_out
 from amazon.opentelemetry.distro.exporter.otlp.aws.common._aws_http_headers import _OTLP_AWS_HTTP_HEADERS
 from amazon.opentelemetry.distro.exporter.otlp.aws.common.aws_auth_session import AwsAuthSession
@@ -15,11 +18,8 @@ from amazon.opentelemetry.distro.exporter.otlp.aws.environment_variables import 
     AWS_TRACES_EXPORTER_SERVICE,
 )
 from amazon.opentelemetry.distro.llo_handler import LLOHandler
-from opentelemetry._logs import get_logger_provider
 from opentelemetry.exporter.otlp.proto.http import Compression
-from opentelemetry.exporter.otlp.proto.http._common import _resolve_endpoint
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import DEFAULT_TRACES_EXPORT_PATH, OTLPSpanExporter
-from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk.environment_variables import OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExportResult

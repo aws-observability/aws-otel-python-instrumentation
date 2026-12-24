@@ -17,10 +17,9 @@ import logging
 import os
 import threading
 
-from opentelemetry._logs import LogRecord, SeverityNumber
-from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from amazon.opentelemetry.distro._otel_compat.api import LogRecord, SeverityNumber
+from amazon.opentelemetry.distro._otel_compat.otlp import OTLPLogExporter
+from amazon.opentelemetry.distro._otel_compat.sdk import BatchLogRecordProcessor, LoggerProvider
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.trace import INVALID_SPAN, NonRecordingSpan, SpanContext, TraceFlags
 from opentelemetry.trace.propagation import set_span_in_context

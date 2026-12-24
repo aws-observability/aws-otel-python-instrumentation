@@ -13,6 +13,7 @@ from time import time_ns
 from typing import Any, Iterator, List, Optional, Sequence
 from urllib.parse import urlparse
 
+from amazon.opentelemetry.distro._otel_compat.api import _agnosticcontextmanager
 from amazon.opentelemetry.distro._udp_span_payload import (
     TRUNCATED_ATTRIBUTE_KEY,
     build_payloads,
@@ -28,7 +29,6 @@ from opentelemetry.sdk.environment_variables import OTEL_RESOURCE_ATTRIBUTES, OT
 from opentelemetry.trace import SpanKind
 from opentelemetry.trace.status import Status, StatusCode
 from opentelemetry.util import types
-from opentelemetry.util._decorator import _agnosticcontextmanager
 from opentelemetry.util.types import Attributes
 
 logger = logging.getLogger(__name__)

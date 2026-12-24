@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any, Dict, Optional
 
-from opentelemetry._logs import LogRecord, SeverityNumber
+from amazon.opentelemetry.distro._otel_compat.api import LogRecord, SeverityNumber
 from opentelemetry.trace import INVALID_SPAN, NonRecordingSpan, SpanContext, TraceFlags
 from opentelemetry.trace.propagation import set_span_in_context
 

@@ -15,12 +15,12 @@ from amazon.opentelemetry.distro._utils import should_add_application_signals_di
 from opentelemetry.sdk.metrics import Counter
 from opentelemetry.sdk.metrics import Histogram as HistogramInstr
 from opentelemetry.sdk.metrics import ObservableCounter, ObservableGauge, ObservableUpDownCounter, UpDownCounter
-from opentelemetry.sdk.metrics._internal.point import Metric
 from opentelemetry.sdk.metrics.export import (
     AggregationTemporality,
     ExponentialHistogram,
     Gauge,
     Histogram,
+    Metric,
     MetricExporter,
     MetricExportResult,
     MetricsData,

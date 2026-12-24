@@ -6,11 +6,9 @@ import logging
 import os
 from typing import Mapping, Optional, Sequence, cast
 
+from amazon.opentelemetry.distro._otel_compat.sdk import BatchExportStrategy, BatchLogRecordProcessor, ReadableLogRecord
 from amazon.opentelemetry.distro.exporter.otlp.aws.logs.otlp_aws_log_record_exporter import OTLPAwsLogRecordExporter
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, attach, detach, set_value
-from opentelemetry.sdk._logs import ReadableLogRecord
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
-from opentelemetry.sdk._shared_internal import BatchExportStrategy
 from opentelemetry.util.types import AnyValue
 
 _logger = logging.getLogger(__name__)
