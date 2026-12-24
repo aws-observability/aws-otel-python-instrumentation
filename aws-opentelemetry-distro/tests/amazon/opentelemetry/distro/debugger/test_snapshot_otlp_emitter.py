@@ -18,7 +18,7 @@ from amazon.opentelemetry.distro.debugger._snapshot_models import (
 )
 from amazon.opentelemetry.distro.debugger._snapshot_otlp_emitter import SnapshotOtlpEmitter
 from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import InMemoryLogExporter, SimpleLogRecordProcessor
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
 
 
@@ -27,7 +27,7 @@ class TestSnapshotOtlpEmitter(unittest.TestCase):
 
     def setUp(self):
         """Set up test fixtures with in-memory exporter."""
-        self.log_exporter = InMemoryLogExporter()
+        self.log_exporter = InMemoryLogRecordExporter()
         resource = Resource.create({"service.name": "test-service"})
 
         self.logger_provider = LoggerProvider(resource=resource)

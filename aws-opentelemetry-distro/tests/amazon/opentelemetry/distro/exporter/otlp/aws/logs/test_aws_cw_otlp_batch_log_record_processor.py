@@ -10,15 +10,28 @@ from amazon.opentelemetry.distro.exporter.otlp.aws.logs._aws_cw_otlp_batch_log_r
     OTEL_AWS_EXPERIMENTAL_LOGS_SIZE_ESTIMATE_UNLIMITED_DEPTH,
     AwsCloudWatchOtlpBatchLogRecordProcessor,
 )
-from opentelemetry._logs._internal import LogRecord
+from opentelemetry._logs import LogRecord
 from opentelemetry._logs.severity import SeverityNumber
 from opentelemetry.sdk._logs import ReadableLogRecord
 from opentelemetry.sdk._logs.export import LogRecordExportResult
 from opentelemetry.sdk._shared_internal import BatchExportStrategy
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope
-from opentelemetry.trace import TraceFlags
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, set_span_in_context
 from opentelemetry.util.types import AnyValue
+
+# Context carrying a sampled span. API 1.46 derives a LogRecord's trace_id/span_id/trace_flags from
+# its context instead of accepting them as constructor arguments.
+_TRACE_CONTEXT = set_span_in_context(
+    NonRecordingSpan(
+        SpanContext(
+            trace_id=0x123456789ABCDEF0123456789ABCDEF0,
+            span_id=0x123456789ABCDEF0,
+            is_remote=False,
+            trace_flags=TraceFlags(1),
+        )
+    )
+)
 
 
 # pylint: disable=too-many-public-methods
@@ -118,9 +131,7 @@ class TestAwsBatchLogRecordProcessor(unittest.TestCase):
 
         record = LogRecord(
             timestamp=int(time.time_ns()),
-            trace_id=0x123456789ABCDEF0123456789ABCDEF0,
-            span_id=0x123456789ABCDEF0,
-            trace_flags=TraceFlags(1),
+            context=_TRACE_CONTEXT,
             severity_text="INFO",
             severity_number=SeverityNumber.INFO,
             body=log_body,
@@ -489,9 +500,7 @@ class TestAwsBatchLogRecordProcessor(unittest.TestCase):
         for _ in range(count):
             record = LogRecord(
                 timestamp=int(time.time_ns()),
-                trace_id=0x123456789ABCDEF0123456789ABCDEF0,
-                span_id=0x123456789ABCDEF0,
-                trace_flags=TraceFlags(1),
+                context=_TRACE_CONTEXT,
                 severity_text="INFO",
                 severity_number=SeverityNumber.INFO,
                 body=generate_nested_value(log_body_depth, log_body, create_map),
