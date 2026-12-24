@@ -18,7 +18,7 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
   rejects private imports anywhere else, and a new `*-test-aws-opentelemetry-distro-otel-latest` tox env runs the
   distro tests against the newer release. With `OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED=true` logs are
   bridged by exactly one handler, also when `OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION=true` is set.
-  ([#PRNUMBER](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/PRNUMBER))
+  ([#1015](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1015))
 - fix: Application Signals now falls back to the stable OpenTelemetry semantic convention attributes when the legacy
   ones are absent: `server.address`/`server.port`, `network.peer.address`/`network.peer.port` and `url.full` for
   RemoteService, `url.full` and `http.request.method` for RemoteOperation, `http.response.status_code` for
