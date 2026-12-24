@@ -32,9 +32,8 @@ from typing import Any, Dict, Optional, Sequence
 
 from google.protobuf.json_format import MessageToJson
 
+from amazon.opentelemetry.distro._otel_compat.sdk import LogRecordExporter, LogRecordExportResult, ReadableLogRecord
 from opentelemetry.exporter.otlp.proto.common.metrics_encoder import encode_metrics
-from opentelemetry.sdk._logs import ReadableLogRecord
-from opentelemetry.sdk._logs.export import LogRecordExporter, LogRecordExportResult
 from opentelemetry.sdk.metrics import Counter, Histogram
 from opentelemetry.sdk.metrics.export import AggregationTemporality, MetricExporter, MetricExportResult, MetricsData
 from opentelemetry.sdk.metrics.view import Aggregation

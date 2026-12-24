@@ -37,7 +37,7 @@ def _build_log_otlp_exporter(logs_endpoint: str, headers: dict, compression):
     """
     # Module-local import to preserve the file's lazy-import posture (defer OTel SDK).
     # pylint: disable=import-outside-toplevel
-    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    from amazon.opentelemetry.distro._otel_compat.otlp import OTLPLogExporter
 
     return OTLPLogExporter(endpoint=logs_endpoint, headers=headers, compression=compression)
 
@@ -405,6 +405,7 @@ class ServiceEventsInstrumentation:
         """Create dedicated OTLP LoggerProvider + MeterProvider + ServiceEventsOtlpEmitter."""
         # Defer OTel SDK / exporter imports so this module imports without those deps.
         # pylint: disable=import-outside-toplevel
+        from amazon.opentelemetry.distro._otel_compat.sdk import BatchLogRecordProcessor, LoggerProvider
         from amazon.opentelemetry.distro.serviceevents.exporter.cloudwatch_file_exporter import (
             ServiceEventsCloudWatchLogFileExporter,
             ServiceEventsCloudWatchMetricFileExporter,
@@ -412,8 +413,6 @@ class ServiceEventsInstrumentation:
         from amazon.opentelemetry.distro.serviceevents.exporter.otlp_emitter import ServiceEventsOtlpEmitter
         from opentelemetry.exporter.otlp.proto.http import Compression
         from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
-        from opentelemetry.sdk._logs import LoggerProvider
-        from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
         from opentelemetry.sdk.metrics import Counter, Histogram, MeterProvider
         from opentelemetry.sdk.metrics.export import AggregationTemporality, PeriodicExportingMetricReader
         from opentelemetry.sdk.resources import Resource

@@ -4,7 +4,6 @@
 
 # pylint: disable=too-many-lines
 
-import logging
 import os
 import re
 from importlib.metadata import version
@@ -17,6 +16,26 @@ from typing_extensions import override
 
 from amazon.opentelemetry.distro._aws_attribute_keys import AWS_LOCAL_SERVICE, AWS_SERVICE_TYPE
 from amazon.opentelemetry.distro._aws_resource_attribute_configurator import get_service_attribute
+from amazon.opentelemetry.distro._otel_compat.api import (
+    OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED,
+    get_logger_provider,
+    set_logger_provider,
+)
+from amazon.opentelemetry.distro._otel_compat.otlp import OTLPLogExporter
+from amazon.opentelemetry.distro._otel_compat.sdk import (
+    BatchLogRecordProcessor,
+    ConsoleLogRecordExporter,
+    LoggerProvider,
+    LogRecordExporter,
+    _get_exporter_names,
+    _get_id_generator,
+    _get_sampler,
+    _import_exporters,
+    _import_id_generator,
+    _import_sampler,
+    _OTelSDKConfigurator,
+    install_logging_handler,
+)
 from amazon.opentelemetry.distro._utils import (
     AWS_DNS_SUFFIX_PATTERN,
     get_aws_session,
@@ -50,27 +69,10 @@ from amazon.opentelemetry.distro.sampler._aws_xray_adaptive_sampling_config impo
 from amazon.opentelemetry.distro.sampler.aws_xray_remote_sampler import AwsXRayRemoteSampler
 from amazon.opentelemetry.distro.scope_based_exporter import ScopeBasedPeriodicExportingMetricReader
 from amazon.opentelemetry.distro.scope_based_filtering_view import ScopeBasedRetainingView
-from opentelemetry._logs import get_logger_provider, set_logger_provider
-from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter as OTLPHttpOTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.metrics import set_meter_provider
 from opentelemetry.processor.baggage import BaggageSpanProcessor
-from opentelemetry.sdk._configuration import (
-    _get_exporter_names,
-    _get_id_generator,
-    _get_sampler,
-    _import_exporters,
-    _import_id_generator,
-    _import_sampler,
-    _OTelSDKConfigurator,
-    _overwrite_logging_config_fns,
-)
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, ConsoleLogRecordExporter, LogRecordExporter
-from opentelemetry.sdk.environment_variables import (
-    _OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED as OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED,
-)
 from opentelemetry.sdk.environment_variables import (
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OTEL_EXPORTER_OTLP_HEADERS,
@@ -88,10 +90,10 @@ from opentelemetry.sdk.environment_variables import (
 from opentelemetry.sdk.extension.aws.resource.ec2 import AwsEc2ResourceDetector
 from opentelemetry.sdk.extension.aws.resource.ecs import AwsEcsResourceDetector
 from opentelemetry.sdk.extension.aws.resource.eks import AwsEksResourceDetector
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics._internal.instrument import (
+from opentelemetry.sdk.metrics import (
     Counter,
     Histogram,
+    MeterProvider,
     ObservableCounter,
     ObservableGauge,
     ObservableUpDownCounter,
@@ -321,10 +323,9 @@ def _init_logging(
         )
 
     if setup_logging_handler:
-        # Add OTel handler
-        handler = LoggingHandler(level=logging.NOTSET, logger_provider=provider)
-        logging.getLogger().addHandler(handler)
-        _overwrite_logging_config_fns(handler)
+        # Bridge standard-library logs exactly once. The compat layer picks the handler that exists in the installed
+        # OpenTelemetry version, and the distro then keeps LoggingInstrumentor from adding a second one.
+        install_logging_handler(provider)
 
 
 def _init_tracing(

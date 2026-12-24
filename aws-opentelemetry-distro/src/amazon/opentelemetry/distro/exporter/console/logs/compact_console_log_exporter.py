@@ -7,20 +7,9 @@ import re
 import sys
 from typing import IO, Sequence
 
-try:
-    from opentelemetry.sdk._logs.export import LogRecordExportResult as LogExportResult
-except ImportError:
-    from opentelemetry.sdk._logs.export import LogExportResult
-
-# Support both old (LogData/LogExporter) and new (ReadableLogRecord/LogRecordExporter) APIs
-try:
-    from opentelemetry.sdk._logs.export import LogRecordExporter
-
-    _BASE_CLASS = LogRecordExporter
-except ImportError:
-    from opentelemetry.sdk._logs.export import LogExporter
-
-    _BASE_CLASS = LogExporter
+# The compat layer resolves the exporter base class and result enum under their current or older names.
+from amazon.opentelemetry.distro._otel_compat.sdk import LogRecordExporter as _BASE_CLASS
+from amazon.opentelemetry.distro._otel_compat.sdk import LogRecordExportResult as LogExportResult
 
 _logger = logging.getLogger(__name__)
 

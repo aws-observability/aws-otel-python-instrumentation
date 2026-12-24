@@ -1043,7 +1043,7 @@ class TestAwsOpenTelemetryConfigurator(TestCase):
         self.assertIsInstance(_customize_logs_exporter(OTLPGrpcLogExporter()), OTLPGrpcLogExporter)
 
     # Need to patch all of these to prevent some weird multi-threading error with the LogProvider
-    @patch("amazon.opentelemetry.distro.aws_opentelemetry_configurator.LoggingHandler", return_value=MagicMock())
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_configurator.install_logging_handler")
     @patch("logging.getLogger", return_value=MagicMock())
     @patch("amazon.opentelemetry.distro.aws_opentelemetry_configurator._customize_logs_exporter")
     @patch("amazon.opentelemetry.distro.aws_opentelemetry_configurator.LoggerProvider", return_value=MagicMock())
@@ -1086,7 +1086,7 @@ class TestAwsOpenTelemetryConfigurator(TestCase):
 
         os.environ.pop(OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)
 
-    @patch("amazon.opentelemetry.distro.aws_opentelemetry_configurator.LoggingHandler", return_value=MagicMock())
+    @patch("amazon.opentelemetry.distro.aws_opentelemetry_configurator.install_logging_handler")
     @patch("logging.getLogger", return_value=MagicMock())
     @patch("amazon.opentelemetry.distro.aws_opentelemetry_configurator._customize_logs_exporter")
     @patch("amazon.opentelemetry.distro.aws_opentelemetry_configurator.LoggerProvider", return_value=MagicMock())

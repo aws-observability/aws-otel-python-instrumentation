@@ -66,6 +66,13 @@ import os
 import sys
 from logging import ERROR, Logger, getLogger
 
+from amazon.opentelemetry.distro._otel_compat.api import (
+    AUTO_INSTRUMENTATION_LOAD_LOGGER_NAME,
+    OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED,
+    EntryPoint,
+    entry_points,
+)
+from amazon.opentelemetry.distro._otel_compat.sdk import logging_instrumentor_kwargs
 from amazon.opentelemetry.distro._utils import (
     OTEL_METRICS_ADD_APPLICATION_SIGNALS_DIMENSIONS,
     get_aws_dns_suffix,
@@ -87,15 +94,11 @@ from opentelemetry.environment_variables import (
     OTEL_PYTHON_ID_GENERATOR,
     OTEL_TRACES_EXPORTER,
 )
-from opentelemetry.instrumentation.auto_instrumentation import _load
 from opentelemetry.instrumentation.environment_variables import OTEL_PYTHON_DISABLED_INSTRUMENTATIONS
 from opentelemetry.instrumentation.logging import LEVELS
 from opentelemetry.instrumentation.logging.environment_variables import (
     OTEL_PYTHON_LOG_CORRELATION,
     OTEL_PYTHON_LOG_LEVEL,
-)
-from opentelemetry.sdk.environment_variables import (
-    _OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED as OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED,
 )
 from opentelemetry.sdk.environment_variables import (
     OTEL_EXPORTER_OTLP_ENDPOINT,
@@ -105,11 +108,12 @@ from opentelemetry.sdk.environment_variables import (
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
 )
 from opentelemetry.trace import get_tracer_provider
-from opentelemetry.util._importlib_metadata import EntryPoint, entry_points
 
 _logger: Logger = getLogger(__name__)
 # Suppress configurator warnings from auto-instrumentation
-_load._logger.setLevel(LEVELS.get(os.environ.get(OTEL_PYTHON_LOG_LEVEL, "error").lower(), ERROR))
+getLogger(AUTO_INSTRUMENTATION_LOAD_LOGGER_NAME).setLevel(
+    LEVELS.get(os.environ.get(OTEL_PYTHON_LOG_LEVEL, "error").lower(), ERROR)
+)
 
 
 # Controls AWS native agentic instrumentors when AGENT_OBSERVABILITY_ENABLED=true.
@@ -274,6 +278,9 @@ class AwsOpenTelemetryDistro(OpenTelemetryDistro):
         """
         if is_agent_observability_enabled() and self._should_skip_instrumentor(entry_point):
             return
+        # Keeps standard-library logs bridged once: if the configurator already installed the logging handler,
+        # LoggingInstrumentor is told not to install another one.
+        kwargs = logging_instrumentor_kwargs(entry_point.name, kwargs)
         super().load_instrumentor(entry_point, **kwargs)
 
     @staticmethod

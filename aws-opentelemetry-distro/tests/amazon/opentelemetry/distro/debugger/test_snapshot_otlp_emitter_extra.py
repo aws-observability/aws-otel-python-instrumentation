@@ -20,7 +20,7 @@ from amazon.opentelemetry.distro.debugger._snapshot_otlp_emitter import (
     SnapshotOtlpEmitter,
 )
 from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import InMemoryLogExporter, SimpleLogRecordProcessor
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
 
 class TestEndpointResolution(unittest.TestCase):
@@ -193,7 +193,7 @@ class TestEmitSnapshot(unittest.TestCase):
     """Tests for emit_snapshot using an in-memory exporter."""
 
     def setUp(self):
-        self.log_exporter = InMemoryLogExporter()
+        self.log_exporter = InMemoryLogRecordExporter()
         self.logger_provider = LoggerProvider()
         self.logger_provider.add_log_record_processor(SimpleLogRecordProcessor(self.log_exporter))
         self.emitter = SnapshotOtlpEmitter()
