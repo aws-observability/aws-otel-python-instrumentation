@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Modifications Copyright The OpenTelemetry Authors. Licensed under the Apache License 2.0 License.
 import importlib
+import os
+from typing import Dict
 
 from botocore.exceptions import ClientError
 
@@ -26,6 +28,7 @@ from amazon.opentelemetry.distro.patches._bedrock_patches import (  # noqa # pyl
     is_bedrock_instrumentation_disabled,
 )
 from opentelemetry.instrumentation.botocore import (
+    AiobotocoreInstrumentor,
     BotocoreInstrumentor,
     _apply_response_attributes,
     _determine_call_context,
@@ -43,6 +46,7 @@ from opentelemetry.instrumentation.botocore.extensions.types import (
 from opentelemetry.instrumentation.botocore.utils import _safe_invoke, get_server_attributes
 from opentelemetry.instrumentation.utils import is_instrumentation_enabled, suppress_http_instrumentation
 from opentelemetry.propagate import get_global_textmap
+from opentelemetry.propagators.aws.aws_xray_propagator import TRACE_HEADER_KEY
 from opentelemetry.semconv._incubating.attributes.aws_attributes import (
     AWS_KINESIS_STREAM_NAME,
     AWS_LAMBDA_RESOURCE_MAPPING_ID,
@@ -51,6 +55,11 @@ from opentelemetry.semconv._incubating.attributes.aws_attributes import (
 from opentelemetry.semconv.trace import SpanAttributes
 from opentelemetry.trace.span import Span
 
+_AWS_LAMBDA_FUNCTION_NAME_ENV = "AWS_LAMBDA_FUNCTION_NAME"
+_AWS_LAMBDA_TRACE_ID_ENV = "_X_AMZN_TRACE_ID"
+# X-Ray trace header fields that describe the active span; every other field (e.g. Lineage) is preserved.
+_XRAY_SPAN_CONTEXT_FIELDS = frozenset(("root", "parent", "sampled"))
+
 
 def _apply_botocore_instrumentation_patches() -> None:
     """Botocore instrumentation patches
@@ -58,6 +67,7 @@ def _apply_botocore_instrumentation_patches() -> None:
     Adds patches to provide additional support and Java parity for Kinesis, S3, and SQS.
     """
     _apply_botocore_propagator_patch()
+    _apply_botocore_prepare_request_patch()
     _apply_botocore_api_call_patch()
     _apply_botocore_kinesis_patch()
     _apply_botocore_s3_patch()
@@ -86,6 +96,63 @@ def _apply_botocore_propagator_patch() -> None:
 
     # Apply the patch
     BotocoreInstrumentor.__init__ = patched_init
+
+
+# Known issue in OpenTelemetry upstream botocore auto-instrumentation
+# TODO: Contribute fix upstream and remove from ADOT patch after the contribution
+def _apply_botocore_prepare_request_patch() -> None:
+    """Botocore instrumentation patch for trace header injection
+
+    Upstream skips injection when the request already has an X-Amzn-Trace-Id header. In AWS Lambda, botocore adds
+    the Lambda platform trace header (from _X_AMZN_TRACE_ID) before the request is prepared, so outgoing AWS SDK
+    calls carry the platform trace context instead of the active span, and no other propagator headers are sent.
+
+    This patch always injects the active span context. The X-Amzn-Trace-Id value takes Root, Parent and Sampled from
+    the active span and keeps every other field of the existing header (e.g. Lineage, used by Lambda recursive loop
+    detection) unchanged and in order. Each injected header is set exactly once, so applying the patch from both the
+    botocore and aiobotocore instrumentors still results in a single header.
+    """
+
+    # pylint: disable=unused-argument
+    def patched_endpoint_prepare_request(self, wrapped, instance, args, kwargs):
+        _inject_trace_headers(self.propagator, args[0].headers)
+        return wrapped(*args, **kwargs)
+
+    BotocoreInstrumentor._patched_endpoint_prepare_request = patched_endpoint_prepare_request
+    AiobotocoreInstrumentor._patched_endpoint_prepare_request = patched_endpoint_prepare_request
+
+
+def _inject_trace_headers(propagator, headers) -> None:
+    """Inject the active span context into the request headers, merging into an existing X-Amzn-Trace-Id header."""
+    # Without a valid span the X-Ray propagator emits no X-Amzn-Trace-Id, so the existing (platform) header is kept;
+    # other propagators such as baggage still inject as upstream does.
+    carrier: Dict[str, str] = {}
+    propagator.inject(carrier)
+    if not carrier:
+        return
+
+    # botocore request headers are case-insensitive
+    existing_trace_header = headers.get(TRACE_HEADER_KEY)
+    if not existing_trace_header and os.environ.get(_AWS_LAMBDA_FUNCTION_NAME_ENV):
+        existing_trace_header = os.environ.get(_AWS_LAMBDA_TRACE_ID_ENV)
+
+    for key, value in carrier.items():
+        if existing_trace_header and key.lower() == TRACE_HEADER_KEY.lower():
+            value = _merge_trace_header(value, existing_trace_header)
+        # botocore request headers append on assignment, so remove any existing value first
+        if key in headers:
+            del headers[key]
+        headers[key] = value
+
+
+def _merge_trace_header(span_trace_header: str, existing_trace_header: str) -> str:
+    """Return the span X-Amzn-Trace-Id value followed by the non span context fields of the existing header."""
+    fields = [span_trace_header]
+    for field in existing_trace_header.split(";"):
+        field = field.strip()
+        if field and field.split("=", 1)[0].strip().lower() not in _XRAY_SPAN_CONTEXT_FIELDS:
+            fields.append(field)
+    return ";".join(fields)
 
 
 def _apply_botocore_lambda_patch() -> None:

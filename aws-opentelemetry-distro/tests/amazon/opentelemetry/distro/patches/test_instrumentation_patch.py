@@ -926,6 +926,11 @@ class TestInstrumentationPatch(TestCase):
         self.assertIsNotNone(test_instrumentor.propagator)
         # The default propagator should not be the global propagator initially
         # This test ensures upstream hasn't changed their default behavior
+        # Upstream botocore and aiobotocore instrumentors have their own trace header injection
+        self.assertIsNot(
+            BotocoreInstrumentor._patched_endpoint_prepare_request,
+            AiobotocoreInstrumentor._patched_endpoint_prepare_request,
+        )
 
     def _test_patched_botocore_propagator(self):
         """Test that BotocoreInstrumentor uses global propagator after patching."""
@@ -933,6 +938,11 @@ class TestInstrumentationPatch(TestCase):
         test_instrumentor = BotocoreInstrumentor()
         # After patching, the propagator should be the global one
         self.assertEqual(test_instrumentor.propagator, get_global_textmap())
+        # After patching, botocore and aiobotocore instrumentors share the merging trace header injection
+        self.assertIs(
+            BotocoreInstrumentor._patched_endpoint_prepare_request,
+            AiobotocoreInstrumentor._patched_endpoint_prepare_request,
+        )
 
     def _test_unpatched_starlette_instrumentation(self):
         """Test unpatched starlette instrumentation dependencies."""
