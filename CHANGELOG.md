@@ -16,7 +16,7 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
   seconds of the SDK starting, the SDK is skipped for the rest of the pod's life, and given back if the application
   fails without it too. Skip lines now say what decided: `SDK skipped by startup check:` or
   `SDK skipped by crash-loop guard:`, plus `SDK restored by crash-loop guard:`.
-  ([#TBD](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/TBD))
+  ([#1017](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1017))
 - fix: Application Signals now falls back to the stable OpenTelemetry semantic convention attributes when the legacy
   ones are absent: `server.address`/`server.port`, `network.peer.address`/`network.peer.port` and `url.full` for
   RemoteService, `url.full` and `http.request.method` for RemoteOperation, `http.response.status_code` for
