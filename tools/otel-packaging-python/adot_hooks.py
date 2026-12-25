@@ -4,9 +4,12 @@
 # ADOT additions to the OpenTelemetry Packaging bootstrap. build.sh installs this file as <bundle>/_adot_hooks.py, next
 # to the bootstrap (<bundle>/_otel_packaging_sitecustomize.py), which loads it through patch 0005 and calls:
 #
-#   skip(code, detail)       on every path that leaves the process uninstrumented, after it removed the bundle from
+#   skip(code, detail[, source])
+#                            on every path that leaves the process uninstrumented, after it removed the bundle from
 #                            sys.path and PYTHONPATH. Writes the skip record and the stderr line, and removes the
 #                            variables the operator set for our SDK.
+#   guard_decision()         after every startup check passed, right before the SDK starts: the crash-loop guard. A
+#                            detail means skip (the bootstrap then skips with source "crash-loop guard"); None, load.
 #   before_initialize()      right before it imports and initializes auto-instrumentation.
 #   initialize_failed()      when initialization raised. Undoes everything initialization started.
 #   initialize_succeeded()   when the process is instrumented. Writes the inject record.
@@ -25,6 +28,7 @@
 # pylint: disable=consider-using-f-string  # f-strings are a SyntaxError on Python 2.7
 # pylint: disable=broad-exception-caught  # nothing here may raise into the application's startup
 # pylint: disable=global-statement,import-outside-toplevel
+# pylint: disable=too-many-lines  # one file: the bootstrap loads it by path, on every interpreter it reaches
 
 import io
 import os
@@ -42,6 +46,9 @@ RESULTS_KEEP_LINES = 50
 RESULTS_TRIM_BYTES = 20000
 DETAIL_MAX_LENGTH = 200
 STDERR_PREFIX = "[aws-instrumentation]"
+# What decided, in the stderr line ("SDK skipped by <source>:") and, with underscores, in the record's source field.
+STARTUP_CHECK = "startup check"
+CRASH_LOOP_GUARD = "crash-loop guard"
 
 # The operator lists the variables it set. Without the list (older operators), only values that the
 # CloudWatch agent operator sets and that nothing but the ADOT distro can use are removed: left behind, they break an
@@ -107,10 +114,17 @@ def _container_name_from_resource_attributes():
     return None
 
 
-def _container_name_from_mountinfo():
-    # The kubelet mounts /dev/termination-log from .../pods/<uid>/containers/<container name>/<id>.
+MOUNTINFO = "/proc/self/mountinfo"
+
+
+def _termination_log_source():
+    """(container name, run id) from the kubelet's /dev/termination-log mount, or None outside Kubernetes. The kubelet
+    mounts it from .../pods/<uid>/containers/<container name>/<id>, with a new random id for every start of the
+    container ("to make the path unique for different instances of the same container", makeUID in
+    kuberuntime_container.go): every process of one run sees the same id, the next restart a new one. The run id is
+    None when the path has no such last part."""
     try:
-        with io.open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as mountinfo:
+        with io.open(MOUNTINFO, "r", encoding="utf-8", errors="replace") as mountinfo:
             for line in mountinfo:
                 fields = line.split(" ")
                 if len(fields) < 5 or fields[4] != "/dev/termination-log":
@@ -119,10 +133,16 @@ def _container_name_from_mountinfo():
                 for index in range(2, len(parts) - 1):
                     if parts[index] == "containers" and parts[index - 2] == "pods":
                         if _valid_container_name(parts[index + 1]):
-                            return parts[index + 1]
+                            run = parts[index + 2] if index + 2 < len(parts) else ""
+                            return parts[index + 1], (run if _valid_container_name(run) else None)
     except Exception:
         pass
     return None
+
+
+def _container_name_from_mountinfo():
+    source = _termination_log_source()
+    return source[0] if source else None
 
 
 def _container_name_from_command_line():
@@ -147,7 +167,7 @@ def container_name():
     )
 
 
-def _record_line(decision, code=None, detail=None, removed_variables=None):
+def _record_line(decision, code=None, detail=None, removed_variables=None, source=None):
     fields = [
         ("time", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
         ("layer", LAYER),
@@ -156,6 +176,8 @@ def _record_line(decision, code=None, detail=None, removed_variables=None):
         ("language", LANGUAGE),
         ("decision", decision),
     ]
+    if source is not None:
+        fields.append(("source", source.replace(" ", "_").replace("-", "_")))
     if code is not None:
         fields.append(("reason", code))
     if detail is not None:
@@ -360,8 +382,9 @@ def _application_has_propagators(value):
 # Hooks
 
 
-def skip(code, detail):
-    """Report that this process is not instrumented. Returns True once the stderr line is written."""
+def skip(code, detail, source=STARTUP_CHECK):
+    """Report that this process is not instrumented. Returns True once the stderr line is written. ``source`` is what
+    decided: the startup check (every check the bootstrap makes) or the crash-loop guard."""
     # Named before the operator's variables go: the container name can come from OTEL_RESOURCE_ATTRIBUTES.
     name = container_name()
     removed = []
@@ -370,10 +393,10 @@ def skip(code, detail):
     except Exception:
         pass
     _attempt(_forget_bundle_modules)
-    _append_record(_record_line("skip", code, detail, removed), name)
+    _append_record(_record_line("skip", code, detail, removed, source), name)
     _write_stderr(
-        "%s SDK skipped: reason=%s detail=%s"
-        % (STDERR_PREFIX, _field(code), _field(_single_line(detail, DETAIL_MAX_LENGTH)))
+        "%s SDK skipped by %s: reason=%s detail=%s"
+        % (STDERR_PREFIX, source, _field(code), _field(_single_line(detail, DETAIL_MAX_LENGTH)))
     )
     return True
 
@@ -447,6 +470,7 @@ def _existing_instances():
 def initialize_failed():
     """Undo everything initialization started: patches, providers, threads, hooks, modules, path and environment."""
     global _snapshot
+    _guard_not_attempted()
     snapshot, _snapshot = _snapshot, None
     if snapshot is None:
         return
@@ -463,6 +487,259 @@ def initialize_failed():
         pass
     finally:
         logging.disable(previous_disable)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Crash-loop guard. When the SDK breaks an application, it breaks it on every start, and Kubernetes restarts the
+# container in place, so it crash-loops until someone steps in. The guard stops loading the SDK in a container whose
+# runs keep ending soon after the SDK starts, and gives it back if the application fails without it too.
+#
+# Opt-in (GUARD_FLAG=true), and only inside Kubernetes: the decision needs the run id of the kubelet's
+# termination-log mount, and the pod's emptyDir (this directory), which survives container restarts and is cleared
+# when the pod is replaced. Per container, .guard/<container> holds the state of the latest run that asked the guard:
+#
+#   run=<id> mode=<inject|skip|restored> failures=<n> attempted=<0|1> since=<epoch seconds>
+#
+# attempted=1 is written right before the SDK starts (the "starting" marker); .guard/<container>.<run>.healthy is
+# written GUARD_HEALTHY_SECONDS later by a timer in any process of the run that is still alive. A failure is a run that
+# was attempted but never healthy: it ended while the SDK was starting or soon after, whatever the cause.
+#
+#   mode      previous run                    decision
+#   inject    healthy                         inject; failures reset
+#   inject    failure, failures < 2           inject
+#   inject    failure, failures reach 2       skip
+#   skip      healthy                         keep skipping for the rest of this pod's life
+#   skip      ended early without the SDK     restore (the SDK was not the cause); the guard stays off in this pod
+#   restored  any                             inject
+#
+# The first process of a run decides (it creates .guard/<container>.<run>.run atomically); later processes of the run
+# follow its decision. Every error turns the guard off for the process, and the SDK loads as before: a broken guard
+# never blocks the application.
+
+GUARD_FLAG = "OTEL_AWS_INSTRUMENTATION_GUARD_ENABLED"
+GUARD_DIRECTORY_NAME = ".guard"
+GUARD_HEALTHY_SECONDS = 100
+GUARD_FAILURES_TO_SKIP = 2
+# How long a later process of a run waits for the first one's decision before it loads the SDK as usual.
+GUARD_WAIT_SECONDS = 0.2
+GUARD_REASON = "repeated_failures"
+GUARD_SKIP_DETAIL = (
+    "the previous %d runs of this container ended within %d s of the SDK starting; the SDK stays off in this pod"
+    " (a new pod tries again)"
+)
+GUARD_RESTORE_DETAIL = (
+    "the run without the SDK also ended within %d s, so the SDK is not the cause; it is loaded again and the guard"
+    " stays off in this pod"
+)
+
+_guard = None
+
+
+def _guard_enabled():
+    return os.environ.get(GUARD_FLAG, "").strip().lower() == "true"
+
+
+def _guard_directory():
+    directory = os.path.join(BUNDLE_ROOT, GUARD_DIRECTORY_NAME)
+    try:
+        # Shared by every container the operator injects, which can run as different users, like .results.
+        os.mkdir(directory)
+        os.chmod(directory, 0o1777)
+    except OSError:
+        pass
+    return directory
+
+
+def _read_guard_state(path):
+    """The state fields, or {} for a missing, unreadable or garbled file (treated as no history: the SDK loads)."""
+    state = {}
+    try:
+        descriptor = _open_record(path, os.O_RDONLY)
+        if descriptor is None:
+            return {}
+        try:
+            content = os.read(descriptor, 4096).decode("utf-8", "replace")
+        finally:
+            os.close(descriptor)
+        for item in content.split():
+            key, separator, value = item.partition("=")
+            if separator:
+                state[key] = value
+        if state.get("mode") not in ("inject", "skip", "restored"):
+            return {}
+        state["failures"] = int(state.get("failures", "0"))
+        state["since"] = float(state.get("since", "0"))
+    except Exception:
+        return {}
+    return state
+
+
+def _write_guard_state(path, state):
+    # Written to a temporary file and renamed over the state, so that a process killed mid-write leaves the old or the
+    # new state, never a torn one.
+    temporary = "%s.%d.tmp" % (path, os.getpid())
+    content = "run=%s mode=%s failures=%d attempted=%s since=%.3f\n" % (
+        state["run"],
+        state["mode"],
+        state["failures"],
+        state["attempted"],
+        state["since"],
+    )
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    try:
+        os.write(descriptor, content.encode("utf-8"))
+    finally:
+        os.close(descriptor)
+    os.rename(temporary, path)
+
+
+def _healthy_marker(directory, name, run):
+    return os.path.join(directory, "%s.%s.healthy" % (name, run))
+
+
+def _claim_run(directory, name, run):
+    """True for the first process of this run, which decides; False for the later ones, which follow."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        os.close(os.open(os.path.join(directory, "%s.%s.run" % (name, run)), flags, 0o666))
+        return True
+    except OSError as error:
+        import errno
+
+        if error.errno == errno.EEXIST:
+            return False
+        raise
+
+
+def _decide(directory, name, run, now):
+    """The first process of a run: judge the previous run, write this run's state, and report a restore."""
+    path = os.path.join(directory, name)
+    previous = _read_guard_state(path)
+    mode = previous.get("mode", "inject")
+    failures = previous.get("failures", 0)
+    previous_run = previous.get("run")
+    if previous_run and previous_run != run:
+        healthy = os.path.exists(_healthy_marker(directory, name, previous_run))
+        if mode == "inject":
+            if healthy:
+                failures = 0
+            elif previous.get("attempted") == "1":
+                failures += 1
+            if failures >= GUARD_FAILURES_TO_SKIP:
+                mode = "skip"
+        elif mode == "skip" and not healthy:
+            mode = "restored"
+            _report_restore(name)
+    state = {
+        "run": run,
+        "mode": mode,
+        "failures": failures,
+        "attempted": "0" if mode == "skip" else "1",
+        "since": now,
+    }
+    _write_guard_state(path, state)
+    _remove_other_runs(directory, name, run)
+    return state
+
+
+def _remove_other_runs(directory, name, run):
+    # The previous run's markers were read above; nothing reads older ones.
+    try:
+        for entry in os.listdir(directory):
+            if entry.startswith(name + ".") and entry.split(".")[-1] in ("run", "healthy"):
+                if entry not in ("%s.%s.run" % (name, run), "%s.%s.healthy" % (name, run)):
+                    os.remove(os.path.join(directory, entry))
+    except Exception:
+        pass
+
+
+def _follow(directory, name, run):
+    """A later process of a run: the first process's decision, or None if it does not appear in time."""
+    path = os.path.join(directory, name)
+    deadline = time.time() + GUARD_WAIT_SECONDS
+    while True:
+        state = _read_guard_state(path)
+        if state.get("run") == run:
+            return state
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.01)
+
+
+def _report_restore(name):
+    detail = GUARD_RESTORE_DETAIL % GUARD_HEALTHY_SECONDS
+    _append_record(_record_line("inject", GUARD_REASON, detail, None, CRASH_LOOP_GUARD), name)
+    _write_stderr(
+        "%s SDK restored by %s: reason=%s detail=%s"
+        % (STDERR_PREFIX, CRASH_LOOP_GUARD, GUARD_REASON, _field(_single_line(detail, DETAIL_MAX_LENGTH)))
+    )
+
+
+def _start_healthy_timer(directory, name, run, since):
+    import threading
+
+    def mark_healthy():
+        try:
+            os.close(os.open(_healthy_marker(directory, name, run), os.O_WRONLY | os.O_CREAT, 0o666))
+        except Exception:
+            pass
+
+    timer = threading.Timer(max(0.0, since + GUARD_HEALTHY_SECONDS - time.time()), mark_healthy)
+    timer.daemon = True
+    timer.name = "aws-instrumentation-guard"
+    timer.start()
+    return timer
+
+
+def guard_decision():
+    """Called by the bootstrap right before the SDK starts, after every startup check passed. Returns the detail of a
+    skip, or None to load the SDK."""
+    global _guard
+    _guard = None
+    try:
+        if not _guard_enabled():
+            return None
+        source = _termination_log_source()
+        if source is None or source[1] is None:
+            return None
+        name, run = container_name(), source[1]
+        directory = _guard_directory()
+        now = time.time()
+        if _claim_run(directory, name, run):
+            state = _decide(directory, name, run, now)
+        else:
+            state = _follow(directory, name, run)
+        if state is None:
+            return None
+        _guard = {"directory": directory, "name": name, "state": state}
+        _guard["timer"] = _start_healthy_timer(directory, name, run, state["since"])
+        if state["mode"] == "skip":
+            return GUARD_SKIP_DETAIL % (GUARD_FAILURES_TO_SKIP, GUARD_HEALTHY_SECONDS)
+    except Exception:
+        _guard = None
+    return None
+
+
+def _guard_not_attempted():
+    # The SDK raised while starting and the teardown undid it: the application runs on without the SDK, so the way this
+    # run ends says nothing about the SDK, and nothing of ours may stay behind in it, the guard's timer included.
+    global _guard
+    guard, _guard = _guard, None
+    if guard is None or guard["state"]["mode"] == "skip":
+        return
+    try:
+        guard["timer"].cancel()
+        guard["timer"].join(1)
+    except Exception:
+        pass
+    try:
+        path = os.path.join(guard["directory"], guard["name"])
+        state = _read_guard_state(path)
+        if state.get("run") == guard["state"]["run"]:
+            state["attempted"] = "0"
+            _write_guard_state(path, state)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------------------------------------------------

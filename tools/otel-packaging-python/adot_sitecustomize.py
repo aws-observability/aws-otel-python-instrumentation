@@ -60,7 +60,9 @@ def _report_skip(bundle_root, reason):
         pass
     try:
         detail = " ".join(reason.split()).replace("\\", "\\\\").replace('"', '\\"')
-        sys.stderr.write('[aws-instrumentation] SDK skipped: reason=bootstrap_error detail="%s"\n' % detail)
+        sys.stderr.write(
+            '[aws-instrumentation] SDK skipped by startup check: reason=bootstrap_error detail="%s"\n' % detail
+        )
         sys.stderr.flush()
     except Exception:  # pylint: disable=broad-exception-caught
         pass

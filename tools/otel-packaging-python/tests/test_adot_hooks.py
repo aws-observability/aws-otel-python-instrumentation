@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Tests for adot_hooks.py, which the bootstrap calls through patch 0005: the skip record and stderr line, the removal
-of the operator's variables on a skip, and the teardown after a failed initialization.
+of the operator's variables on a skip, the teardown after a failed initialization, and the crash-loop guard.
 
 The record and variable tests use the small fake payload from conftest. The teardown tests use the payload the image
 ships (the real ADOT distro, SDK and instrumentations), because what they check is that everything those start is
@@ -23,6 +23,7 @@ from conftest import (
     AUTO_INSTRUMENTATION,
     CONTAINER,
     OPERATOR_ENV,
+    STATE_SCRIPT,
     TOOL_DIRECTORY,
     failing_instrumentor_site,
     operator_environment,
@@ -133,6 +134,7 @@ def test_skip_writes_one_record_line(payload):
     assert record["layer"] == "sdk"
     assert record["language"] == "python"
     assert record["decision"] == "skip"
+    assert record["source"] == "startup_check"
     assert record["reason"] == "python_version_unsupported"
     assert record["detail"].startswith(f"unsupported Python version: {sys.version_info[0]}.{sys.version_info[1]}")
     assert record["pid"].isdigit()
@@ -154,7 +156,7 @@ def test_skip_writes_one_stderr_line(payload):
     lines = stderr.splitlines()
     assert len(lines) == 1
     assert lines[0].startswith(
-        "[aws-instrumentation] SDK skipped: reason=python_version_unsupported "
+        "[aws-instrumentation] SDK skipped by startup check: reason=python_version_unsupported "
         f'detail="unsupported Python version: {sys.version_info[0]}.{sys.version_info[1]}.'
     )
 
@@ -313,7 +315,7 @@ def test_old_interpreters_write_the_skip_record(payload, version):
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == ["None"]
     assert result.stderr.splitlines()[0].startswith(
-        "[aws-instrumentation] SDK skipped: reason=python_version_unsupported"
+        "[aws-instrumentation] SDK skipped by startup check: reason=python_version_unsupported"
     )
     record = _only_record(payload)
     assert record["reason"] == "python_version_unsupported"
@@ -491,8 +493,9 @@ def test_failed_initialization_is_undone(real_payload, receiver, tmp_path):
     assert _exports(receiver) == []
     assert "/application" in receiver.requests
     assert _our_lines(stderr) == [
-        '[aws-instrumentation] SDK skipped: reason=init_failed detail="error when importing/initializing Python '
-        'OpenTelemetry auto-instrumentation: RuntimeError: instrumentor failed on purpose"'
+        "[aws-instrumentation] SDK skipped by startup check: reason=init_failed "
+        'detail="error when importing/initializing Python OpenTelemetry auto-instrumentation: '
+        'RuntimeError: instrumentor failed on purpose"'
     ]
     record = _only_record(real_payload)
     assert record["reason"] == "init_failed"
@@ -774,3 +777,216 @@ def test_skip_leaves_the_application_its_own_packaging(real_payload, receiver, t
     assert application_copy is True
     assert "reason=dependency_conflict" in stderr
     assert _only_record(real_payload)["reason"] == "dependency_conflict"
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Crash-loop guard. Each test plays a container's runs: a run is a new kubelet termination-log mount (a fake
+# mountinfo naming a new run id), and the window is shortened from 100 s to 1 s. A run that "ends early" is a process
+# that exits at once; a "healthy" run is one that lives past the window.
+
+GUARD_ON = {"OTEL_AWS_INSTRUMENTATION_GUARD_ENABLED": "true", CONTAINER: "k8s.container.name=app"}
+GUARD_SKIP_LINE = "[aws-instrumentation] SDK skipped by crash-loop guard: reason=repeated_failures detail="
+GUARD_RESTORE_LINE = "[aws-instrumentation] SDK restored by crash-loop guard: reason=repeated_failures detail="
+LIVE_SCRIPT = STATE_SCRIPT + "\nimport time\ntime.sleep(1.6)\n"
+
+
+class Container:
+    """The runs of one container under the guard, against the fake payload."""
+
+    def __init__(self, payload, tmp_path):
+        self.payload = payload
+        self.mountinfo = tmp_path / "mountinfo"
+        self.runs = 0
+        hooks = payload / "_adot_hooks.py"
+        source = hooks.read_text()
+        assert 'MOUNTINFO = "/proc/self/mountinfo"' in source and "GUARD_HEALTHY_SECONDS = 100" in source
+        source = source.replace('MOUNTINFO = "/proc/self/mountinfo"', f"MOUNTINFO = {str(self.mountinfo)!r}")
+        hooks.write_text(source.replace("GUARD_HEALTHY_SECONDS = 100", "GUARD_HEALTHY_SECONDS = 1"))
+
+    def new_run(self):
+        self.runs += 1
+        root = f"/var/lib/kubelet/pods/uid-1/containers/app/run{self.runs:04d}"
+        self.mountinfo.write_text(f"1 0 0:1 {root} /dev/termination-log rw - ext4 x rw\n")
+
+    def process(self, healthy=False, env=None):
+        """A process of the current run: (whether the SDK loaded, the guard's stderr lines)."""
+        script = LIVE_SCRIPT if healthy else STATE_SCRIPT
+        state, stderr = run_python(operator_pythonpath(self.payload), {**GUARD_ON, **(env or {})}, script=script)
+        return state["initialized"], _our_lines(stderr)
+
+    def run(self, healthy=False, env=None):
+        self.new_run()
+        return self.process(healthy, env)
+
+
+@pytest.fixture(name="container")
+def fixture_container(payload, tmp_path):
+    return Container(payload, tmp_path)
+
+
+def test_guard_skips_the_sdk_after_two_runs_end_early(container, payload):
+    assert container.run() == (True, [])
+    assert container.run() == (True, [])
+    loaded, lines = container.run()
+    assert not loaded
+    assert len(lines) == 1 and lines[0].startswith(GUARD_SKIP_LINE)
+    record = read_records(payload)["app"][-1]
+    assert (record["decision"], record["source"], record["reason"]) == ("skip", "crash_loop_guard", "repeated_failures")
+
+
+def test_guard_skip_leaves_the_application_as_any_other_skip(container, payload):
+    container.run()
+    container.run()
+    container.new_run()
+    state, _ = run_python(operator_pythonpath(payload), GUARD_ON)
+    assert not state["initialized"]
+    assert state["pythonpath"] == ""
+    assert not any(entry.startswith(str(payload)) for entry in state["sys_path"])
+
+
+def test_guard_healthy_run_resets_the_count(container):
+    container.run()
+    assert container.run(healthy=True) == (True, [])
+    container.run()
+    assert container.run() == (True, [])
+
+
+def test_guard_keeps_skipping_while_the_application_is_healthy_without_the_sdk(container):
+    container.run()
+    container.run()
+    assert not container.run(healthy=True)[0]
+    loaded, lines = container.run()
+    assert not loaded
+    assert lines[0].startswith(GUARD_SKIP_LINE)
+
+
+# If the application also ends early without the SDK, the SDK was not the cause: an application with its own startup
+# bug must not lose its telemetry too, and must not cycle between losing and regaining it.
+def test_guard_restores_the_sdk_when_the_application_fails_without_it_and_never_acts_again(container, payload):
+    container.run()
+    container.run()
+    assert not container.run()[0]
+    loaded, lines = container.run()
+    assert loaded
+    assert len(lines) == 1 and lines[0].startswith(GUARD_RESTORE_LINE)
+    record = [line for line in read_records(payload)["app"] if line.get("source") == "crash_loop_guard"][-1]
+    assert (record["decision"], record["reason"]) == ("inject", "repeated_failures")
+    for _ in range(4):
+        assert container.run() == (True, [])
+
+
+def test_guard_is_off_unless_enabled(container, payload):
+    for _ in range(4):
+        container.new_run()
+        state, stderr = run_python(operator_pythonpath(payload), {CONTAINER: "k8s.container.name=app"})
+        assert state["initialized"] and not _our_lines(stderr)
+    assert not (payload / ".guard").exists()
+
+
+def test_guard_is_off_outside_kubernetes(container, payload):
+    # No kubelet termination-log mount: no run id, so no history to judge.
+    for _ in range(4):
+        container.mountinfo.write_text("1 0 0:1 / / rw - overlay overlay rw\n")
+        assert container.process() == (True, [])
+    assert not (payload / ".guard").exists()
+
+
+def test_guard_counts_a_run_once_however_many_processes_it_starts(container):
+    container.run()
+    container.process()
+    container.process()
+    assert container.run() == (True, [])
+
+
+def test_guard_later_processes_of_a_skipped_run_skip_too(container):
+    container.run()
+    container.run()
+    assert not container.run()[0]
+    loaded, lines = container.process()
+    assert not loaded
+    assert lines[0].startswith(GUARD_SKIP_LINE)
+
+
+def _processes_together(payload, count=10):
+    """Starts ``count`` processes of the current run at the same moment: [(stdout, stderr)]."""
+    environment = subprocess_environment(
+        PYTHONPATH=operator_pythonpath(payload), PYTHONDONTWRITEBYTECODE="1", **GUARD_ON
+    )
+    # Started together and only then waited for, so a with block per process would serialize them.
+    processes = [
+        subprocess.Popen(  # pylint: disable=consider-using-with
+            [sys.executable, "-c", STATE_SCRIPT], env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        for _ in range(count)
+    ]
+    results = [process.communicate() for process in processes]
+    assert all(process.returncode == 0 for process in processes)
+    return [(stdout.decode(), stderr.decode()) for stdout, stderr in results]
+
+
+# Workers of a pre-fork server, or several helpers, start at the same moment: the first process of the run decides,
+# the others follow it.
+def test_guard_processes_starting_together_make_one_decision(container, payload):
+    container.run()
+    container.run()
+    container.new_run()
+    results = _processes_together(payload)
+    assert all('"initialized": false' in stdout for stdout, _ in results)
+    assert all(GUARD_SKIP_LINE in stderr for _, stderr in results)
+
+
+def test_guard_processes_starting_together_report_a_restore_once(container, payload):
+    container.run()
+    container.run()
+    container.run()
+    container.new_run()
+    results = _processes_together(payload)
+    assert all('"initialized": true' in stdout for stdout, _ in results)
+    assert sum(stderr.count(GUARD_RESTORE_LINE) for _, stderr in results) == 1
+
+
+# A later process of a run never decides on its own, even when the first one's decision has not appeared yet (the
+# first process is still deciding, or died while deciding): it waits briefly, then loads the SDK as usual.
+def test_guard_later_process_follows_the_first_one_and_never_decides_itself(container, payload):
+    container.run()
+    container.run()
+    container.run()
+    container.new_run()
+    (payload / ".guard" / f"app.run{container.runs:04d}.run").write_text("")
+    assert container.process() == (True, [])
+    assert "mode=skip" in (payload / ".guard" / "app").read_text()
+
+
+# The SDK raised while starting and the teardown undid it: the application runs on without the SDK, so the way the run
+# ends says nothing about the SDK.
+def test_guard_does_not_count_runs_whose_sdk_failed_to_start(container):
+    container.run(env={"FAKE_INITIALIZE": "raise"})
+    container.run(env={"FAKE_INITIALIZE": "raise"})
+    assert container.run()[0]
+
+
+# Found by the crash demo: after a failed initialization the application must run as if it was never injected, so the
+# guard's timer, of no use once the run is not counted, must not stay behind as a thread of ours.
+def test_guard_leaves_no_thread_behind_after_the_sdk_failed_to_start(container, payload):
+    container.new_run()
+    script = "import json, threading; print('STATE ' + json.dumps([t.name for t in threading.enumerate()]))"
+    threads, _ = run_python(operator_pythonpath(payload), {**GUARD_ON, "FAKE_INITIALIZE": "raise"}, script=script)
+    assert threads == ["MainThread"]
+
+
+def test_guard_with_a_garbled_state_loads_the_sdk(container, payload):
+    container.run()
+    container.run()
+    (payload / ".guard" / "app").write_text("\x00garbage mode=nonsense failures=x\n")
+    assert container.run() == (True, [])
+
+
+def test_guard_that_cannot_write_its_state_loads_the_sdk(container, payload):
+    (payload / ".guard").write_text("a file where the directory should be\n")
+    for _ in range(4):
+        assert container.run() == (True, [])
+
+
+def test_guard_directory_is_writable_by_every_container_user(container, payload):
+    container.run()
+    assert (payload / ".guard").stat().st_mode & 0o7777 == 0o1777

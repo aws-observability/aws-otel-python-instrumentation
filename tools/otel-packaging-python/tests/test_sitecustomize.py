@@ -200,7 +200,9 @@ def test_every_skip_names_its_reason_code(payload, tmp_path, setup, code):
     extra_env["OTEL_RESOURCE_ATTRIBUTES"] = "k8s.container.name=app"
     state, stderr = run_python(operator_pythonpath(payload, *customer_entries), extra_env)
     assert _bundle_entries(state, payload) == []
-    assert stderr.splitlines()[-1].startswith(f"[aws-instrumentation] SDK skipped: reason={code} detail=")
+    assert stderr.splitlines()[-1].startswith(
+        f"[aws-instrumentation] SDK skipped by startup check: reason={code} detail="
+    )
     assert [record["reason"] for record in read_records(payload)["app"]] == [code]
 
 
@@ -443,8 +445,9 @@ def test_built_image_undoes_a_failed_initialization(image_payload, tmp_path):
     application = failing_instrumentor_site(tmp_path)
     state, stderr = _run_built_image(image_payload, python_image("3.11"), copy_in=[(f"{application}/.", site_packages)])
     assert (
-        '[aws-instrumentation] SDK skipped: reason=init_failed detail="error when importing/initializing Python '
-        'OpenTelemetry auto-instrumentation: RuntimeError: instrumentor failed on purpose"'
+        "[aws-instrumentation] SDK skipped by startup check: reason=init_failed "
+        'detail="error when importing/initializing Python OpenTelemetry auto-instrumentation: '
+        'RuntimeError: instrumentor failed on purpose"'
     ) in stderr
     assert not state["distro_loaded"]
     assert state["tracer_provider"] is None
@@ -461,7 +464,10 @@ def test_built_image_skips_an_unsupported_python(image_payload, tmp_path):
     state, stderr = _run_built_image(
         image_payload, python_image("3.9"), copy_in=[(own_urllib3, f"{site_packages}/urllib3")]
     )
-    assert 'SDK skipped: reason=python_version_unsupported detail="unsupported Python version: 3.9' in stderr
+    assert (
+        'SDK skipped by startup check: reason=python_version_unsupported detail="unsupported Python version: 3.9'
+        in stderr
+    )
     assert not state["distro_loaded"]
     assert state["tracer_provider"] is None
     assert state["urllib3"] == f"{site_packages}/urllib3/__init__.py"

@@ -131,11 +131,21 @@ decision. `.results` is created writable by every user (mode 1777), because ever
 emptyDir and can run as a different user. Writing is best effort: a record that cannot be written changes nothing.
 
 ```
-time=2026-11-24T21:59:44Z layer=sdk pid=1 program=/app/app.py language=python decision=skip reason=python_version_unsupported detail="unsupported Python version: 3.9.25 ..." env_removed=OTEL_PYTHON_DISTRO version=0.24.0
+time=2026-11-24T21:59:44Z layer=sdk pid=1 program=/app/app.py language=python decision=skip source=startup_check reason=python_version_unsupported detail="unsupported Python version: 3.9.25 ..." env_removed=OTEL_PYTHON_DISTRO version=0.24.0
 ```
 
-`program` is the program path, never the arguments. A skip also prints one line to stderr:
-`[aws-instrumentation] SDK skipped: reason=<code> detail=<short>`.
+`program` is the program path, never the arguments. `source` is what decided: `startup_check` (every check in the
+table below) or `crash_loop_guard` (see Crash-loop guard). A skip also prints one line to stderr, one per Python
+process that skips (its child processes no longer load the bootstrap):
+
+```
+[aws-instrumentation] SDK skipped by startup check: reason=<code> detail="<short>"
+[aws-instrumentation] SDK skipped by crash-loop guard: reason=repeated_failures detail="<short>"
+[aws-instrumentation] SDK restored by crash-loop guard: reason=repeated_failures detail="<short>"
+```
+
+The prefix up to `by <source>` is stable, so that alarms and queries can match on it; reason codes may be added, never
+renamed or removed.
 
 | Reason | When |
 |---|---|
@@ -157,6 +167,35 @@ exactly those go. Without the list, only values nothing but the ADOT distro can 
 `OTEL_PYTHON_CONFIGURATOR=aws_configurator`, `OTEL_TRACES_SAMPLER=xray` with its CloudWatch agent argument, and
 `OTEL_PROPAGATORS` set to the operator's default list, unless the application can load every propagator in it (then
 the value may be the customer's, and works). Everything else may be the customer's and stays.
+
+## Crash-loop guard
+
+When the SDK breaks an application, it breaks it on every start, and Kubernetes restarts the container in place, so it
+crash-loops until someone steps in. Opt-in with `OTEL_AWS_INSTRUMENTATION_GUARD_ENABLED=true`, the guard in
+`adot_hooks.py` stops loading the SDK in a container whose runs keep ending soon after the SDK starts. The bootstrap
+asks it after every startup check passed, right before the SDK starts.
+
+It needs Kubernetes and stays off elsewhere: the run id comes from the kubelet's `/dev/termination-log` mount (a new
+random id for every start of the container), and the state lives in the pod's emptyDir, which survives container
+restarts and is cleared when the pod is replaced. Per container, `.guard/<container>` holds the latest run's state,
+written to a temporary file and renamed over it. Right before the SDK starts, the run is marked as attempted; a timer
+marks it healthy 100 seconds later (`.guard/<container>.<run>.healthy`) in any of its processes still alive. A failure
+is a run that was attempted but never healthy: it ended while the SDK was starting or soon after, whatever the cause.
+
+| Mode | Previous run | Decision |
+|---|---|---|
+| inject | healthy | inject; the count resets |
+| inject | the 1st failure | inject |
+| inject | the 2nd failure in a row | skip (`SDK skipped by crash-loop guard`) |
+| skip | healthy | keep skipping for the rest of the pod's life |
+| skip | ended early without the SDK | restore (`SDK restored by crash-loop guard`); the guard stays off in this pod |
+
+A new pod starts without history and tries the SDK again. A run whose SDK raised while starting (the teardown undid it)
+is not counted. The first process of a run decides (it creates `.guard/<container>.<run>.run` atomically); later
+processes follow it, and load the SDK as usual if its decision does not appear within 0.2 seconds. Any error turns the
+guard off for the process and the SDK loads as before. 100 seconds is the slowest kill by a default liveness probe
+(30 s initial delay, 3 failures 10 s apart, 30 s grace period) plus 10 seconds; a container killed later is not
+counted.
 
 ## Teardown
 
