@@ -7,6 +7,8 @@ The record and variable tests use the small fake payload from conftest. The tear
 ships (the real ADOT distro, SDK and instrumentations), because what they check is that everything those start is
 undone."""
 
+# pylint: disable=too-many-lines  # one test file per source file
+
 import ast
 import logging
 import os
@@ -803,9 +805,9 @@ class Container:
         source = source.replace('MOUNTINFO = "/proc/self/mountinfo"', f"MOUNTINFO = {str(self.mountinfo)!r}")
         hooks.write_text(source.replace("GUARD_HEALTHY_SECONDS = 100", "GUARD_HEALTHY_SECONDS = 1"))
 
-    def new_run(self):
+    def new_run(self, name="app"):
         self.runs += 1
-        root = f"/var/lib/kubelet/pods/uid-1/containers/app/run{self.runs:04d}"
+        root = f"/var/lib/kubelet/pods/uid-1/containers/{name}/run{self.runs:04d}"
         self.mountinfo.write_text(f"1 0 0:1 {root} /dev/termination-log rw - ext4 x rw\n")
 
     def process(self, healthy=False, env=None):
@@ -814,8 +816,8 @@ class Container:
         state, stderr = run_python(operator_pythonpath(self.payload), {**GUARD_ON, **(env or {})}, script=script)
         return state["initialized"], _our_lines(stderr)
 
-    def run(self, healthy=False, env=None):
-        self.new_run()
+    def run(self, healthy=False, env=None, name="app"):
+        self.new_run(name)
         return self.process(healthy, env)
 
 
@@ -873,6 +875,25 @@ def test_guard_restores_the_sdk_when_the_application_fails_without_it_and_never_
     assert (record["decision"], record["reason"]) == ("inject", "repeated_failures")
     for _ in range(4):
         assert container.run() == (True, [])
+
+
+# Customers can set k8s.container.name themselves, to the same value on several containers of a pod. The state must not
+# be shared then: each container would count the other's runs as its own failures.
+def test_guard_counts_containers_with_the_same_resource_attribute_separately(container, payload):
+    assert container.run(name="a") == (True, [])
+    assert container.run(name="b") == (True, [])
+    assert container.run(name="a") == (True, [])
+    assert "failures=1" in (payload / ".guard" / "a").read_text()
+    assert "failures=0" in (payload / ".guard" / "b").read_text()
+
+
+def test_guard_restore_record_stays_with_the_other_records_of_the_container(container, payload):
+    for _ in range(4):
+        container.run(env={CONTAINER: "k8s.container.name=custom"})
+    records = read_records(payload)
+    assert list(records) == ["custom"]
+    guard_records = [record for record in records["custom"] if record.get("source") == "crash_loop_guard"]
+    assert [record["decision"] for record in guard_records] == ["skip", "inject"]
 
 
 def test_guard_is_off_unless_enabled(container, payload):

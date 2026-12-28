@@ -629,7 +629,7 @@ def _decide(directory, name, run, now):
                 mode = "skip"
         elif mode == "skip" and not healthy:
             mode = "restored"
-            _report_restore(name)
+            _report_restore()
     state = {
         "run": run,
         "mode": mode,
@@ -666,9 +666,9 @@ def _follow(directory, name, run):
         time.sleep(0.01)
 
 
-def _report_restore(name):
+def _report_restore():
     detail = GUARD_RESTORE_DETAIL % GUARD_HEALTHY_SECONDS
-    _append_record(_record_line("inject", GUARD_REASON, detail, None, CRASH_LOOP_GUARD), name)
+    _append_record(_record_line("inject", GUARD_REASON, detail, None, CRASH_LOOP_GUARD))
     _write_stderr(
         "%s SDK restored by %s: reason=%s detail=%s"
         % (STDERR_PREFIX, CRASH_LOOP_GUARD, GUARD_REASON, _field(_single_line(detail, DETAIL_MAX_LENGTH)))
@@ -702,7 +702,9 @@ def guard_decision():
         source = _termination_log_source()
         if source is None or source[1] is None:
             return None
-        name, run = container_name(), source[1]
+        # The kubelet's container name, not container_name(): customers can set k8s.container.name to the same value on
+        # several containers, which would then share one state and count each other's runs.
+        name, run = source
         directory = _guard_directory()
         now = time.time()
         if _claim_run(directory, name, run):

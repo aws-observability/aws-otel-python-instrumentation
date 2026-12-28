@@ -177,8 +177,9 @@ asks it after every startup check passed, right before the SDK starts.
 
 It needs Kubernetes and stays off elsewhere: the run id comes from the kubelet's `/dev/termination-log` mount (a new
 random id for every start of the container), and the state lives in the pod's emptyDir, which survives container
-restarts and is cleared when the pod is replaced. Per container, `.guard/<container>` holds the latest run's state,
-written to a temporary file and renamed over it. Right before the SDK starts, the run is marked as attempted; a timer
+restarts and is cleared when the pod is replaced. Per container, `.guard/<container>` (the name in that
+mount, which customers cannot change, unlike `k8s.container.name`) holds the latest run's state, written to a temporary
+file and renamed over it. Right before the SDK starts, the run is marked as attempted; a timer
 marks it healthy 100 seconds later (`.guard/<container>.<run>.healthy`) in any of its processes still alive. A failure
 is a run that was attempted but never healthy: it ended while the SDK was starting or soon after, whatever the cause.
 
