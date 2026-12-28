@@ -44,6 +44,7 @@ from langchain_core.runnables import RunnableLambda, RunnablePassthrough
 from langchain_core.tools import StructuredTool, tool
 
 from amazon.opentelemetry.distro.instrumentation.langchain import LangChainInstrumentor
+from amazon.opentelemetry.distro.instrumentation.langchain.callback_handler import OpenTelemetryCallbackHandler
 from amazon.opentelemetry.distro.instrumentation.langchain.wrapper import PregelWrapper
 from opentelemetry import context, trace
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY
@@ -74,6 +75,7 @@ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GEN_AI_TOOL_CALL_ARGUMENTS,
     GEN_AI_TOOL_CALL_ID,
     GEN_AI_TOOL_CALL_RESULT,
+    GEN_AI_TOOL_DEFINITIONS,
     GEN_AI_TOOL_DESCRIPTION,
     GEN_AI_TOOL_NAME,
     GEN_AI_TOOL_TYPE,
@@ -225,6 +227,131 @@ class TestLangChainInstrumentor(TestCase):
         self.assertEqual(span.attributes[GEN_AI_USAGE_INPUT_TOKENS], 10)
         self.assertEqual(span.attributes[GEN_AI_USAGE_OUTPUT_TOKENS], 20)
         self.assertEqual(span.attributes.get(GEN_AI_RESPONSE_FINISH_REASONS), ("stop",))
+
+    def _assert_chat_span_finish_reason(self, expected):
+        chat_spans = [s for s in self.span_exporter.get_finished_spans() if "chat" in s.name]
+        self.assertEqual(len(chat_spans), 1)
+        attrs = chat_spans[0].attributes
+        self.assertEqual(attrs.get(GEN_AI_RESPONSE_FINISH_REASONS), (expected,))
+        output_messages = json.loads(attrs[GEN_AI_OUTPUT_MESSAGES])
+        validate_otel_genai_schema(output_messages, "gen-ai-output-messages")
+        self.assertEqual(output_messages[0]["finish_reason"], expected)
+
+    # langchain-openai 1.8.5 reports the Responses API status as finish_reason and adds normalized_finish_reason:
+    # https://github.com/langchain-ai/langchain/pull/41926
+    @unittest.skipIf(
+        Version(importlib.metadata.version("langchain-openai")) < Version("1.8.5"),
+        "langchain-openai < 1.8.5 does not set finish_reason for the Responses API",
+    )
+    def test_openai_responses_api_finish_reasons(self):
+        from langchain_openai import ChatOpenAI
+
+        def response_body(status="completed", incomplete_details=None, output=None):
+            return {
+                "id": "resp-mock",
+                "object": "response",
+                "created_at": 1234567890,
+                "status": status,
+                "error": None,
+                "incomplete_details": incomplete_details,
+                "model": "gpt-5.6-sol",
+                "output": output
+                or [
+                    {
+                        "type": "message",
+                        "id": "msg-mock",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Hello", "annotations": []}],
+                    }
+                ],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+                "usage": {
+                    "input_tokens": 10,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 20,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 30,
+                },
+            }
+
+        function_call_output = [
+            {
+                "type": "function_call",
+                "id": "fc-mock",
+                "call_id": "call-mock",
+                "name": "get_weather",
+                "arguments": '{"city": "Seattle"}',
+                "status": "completed",
+            }
+        ]
+        refusal_output = [
+            {
+                "type": "message",
+                "id": "msg-mock",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "refusal", "refusal": "I can't help with that."}],
+            }
+        ]
+        # The "failed" status is not covered: langchain-openai raises on it, so no finish reason is recorded.
+        cases = [
+            ("completed", response_body(), "stop"),
+            ("completed_tool_call", response_body(output=function_call_output), "tool_call"),
+            # Refusals keep LangChain's value, matching the raw "refusal" stop_reason Anthropic reports.
+            ("completed_refusal", response_body(output=refusal_output), "refusal"),
+            (
+                "incomplete_max_output_tokens",
+                response_body(status="incomplete", incomplete_details={"reason": "max_output_tokens"}),
+                "length",
+            ),
+            # LangChain normalizes these to "other", so the status is mapped by the instrumentation.
+            (
+                "incomplete_max_messages",
+                response_body(status="incomplete", incomplete_details={"reason": "max_messages"}),
+                "length",
+            ),
+            ("cancelled", response_body(status="cancelled"), "error"),
+        ]
+        for name, body, expected in cases:
+            with self.subTest(case=name):
+                self.span_exporter.clear()
+
+                def invoke_openai(client):
+                    ChatOpenAI(
+                        model="gpt-5.6-sol",
+                        api_key="fake-key",
+                        client=client.chat.completions,
+                        root_client=client,
+                        streaming=False,
+                        use_responses_api=True,
+                    ).invoke("What is the weather in Seattle?")
+
+                call_mock_llm("openai", invoke_llm_callback=invoke_openai, responses=[body])
+                self._assert_chat_span_finish_reason(expected)
+
+    def test_finish_reason_without_normalized_finish_reason(self):
+        cases = [
+            # Responses API statuses from a message without normalized_finish_reason.
+            ({"finish_reason": "completed"}, "stop"),
+            ({"finish_reason": "failed"}, "error"),
+            # Provider values from versions that predate normalized_finish_reason.
+            ({"finish_reason": "tool_calls"}, "tool_call"),
+            ({"stop_reason": "end_turn"}, "stop"),
+            # "other" falls through to the raw value, which is kept when it is not mapped.
+            ({"finish_reason": "function_call", "normalized_finish_reason": "other"}, "function_call"),
+            ({}, "stop"),
+        ]
+        for response_metadata, expected in cases:
+            with self.subTest(response_metadata=response_metadata):
+                self.span_exporter.clear()
+                llm = GenericFakeChatModel(
+                    messages=iter([AIMessage(content="ok", response_metadata=response_metadata)])
+                )
+                llm.invoke("test")
+                self._assert_chat_span_finish_reason(expected)
 
     def test_create_agent_creates_invoke_agent_span(self):
         @tool
@@ -1177,6 +1304,60 @@ class TestLangChainInstrumentor(TestCase):
         self.assertEqual(child_span.context.trace_id, parent_span.context.trace_id)
         self.assertEqual(child_span.parent.span_id, parent_span.context.span_id)
 
+    def test_tool_calls_in_content_and_message_are_recorded_once(self):
+        first_call = {"type": "tool_call", "id": "call_1", "name": "get_weather", "args": {"city": "Paris"}}
+        second_call = {"type": "tool_call", "id": "call_2", "name": "get_weather", "args": {"city": "Rome"}}
+        # first_call as each provider keeps it in content
+        content_copies = {
+            "tool_call": first_call,
+            "tool_call_chunk": {"type": "tool_call_chunk", "id": "call_1", "name": "get_weather", "args": "{}"},
+            "tool_use": {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
+            "function_call": {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "get_weather",
+                "arguments": '{"city": "Paris"}',
+            },
+            "custom_tool_call": {
+                "type": "custom_tool_call",
+                "id": "ctc_1",
+                "call_id": "call_1",
+                "name": "get_weather",
+                "input": "Paris",
+            },
+        }
+        # Tool calls are recorded from tool_calls after the content parts; second_call is only in tool_calls.
+        expected_parts = [
+            {"type": "text", "content": "Let me check."},
+            {"type": "text", "content": "One moment."},
+            {"type": "tool_call", "id": "call_1", "name": "get_weather", "arguments": {"city": "Paris"}},
+            {"type": "tool_call", "id": "call_2", "name": "get_weather", "arguments": {"city": "Rome"}},
+        ]
+        for block_type, block in content_copies.items():
+            with self.subTest(block_type=block_type):
+                message = AIMessage(
+                    content=[{"type": "text", "text": "Let me check."}, block, {"type": "text", "text": "One moment."}],
+                    tool_calls=[first_call, second_call],
+                )
+
+                _, input_messages = OpenTelemetryCallbackHandler._format_lc_messages([[message]])
+                output_messages = OpenTelemetryCallbackHandler._format_lc_llm_output(
+                    [[ChatGeneration(message=message)]]
+                )
+
+                self.assertEqual(input_messages[0]["parts"], expected_parts)
+                self.assertEqual(output_messages[0]["parts"], expected_parts)
+
+        with self.subTest("tool call only in content"):
+            # e.g. a history message built from content, which LangChain does not parse into tool_calls
+            block = content_copies["tool_use"]
+            message = AIMessage(content=[block])
+
+            _, input_messages = OpenTelemetryCallbackHandler._format_lc_messages([[message]])
+
+            self.assertEqual(input_messages[0]["parts"], [block])
+
     def test_tool_span_has_all_attributes(self):
         def add_numbers(a: int, b: int) -> int:
             return a + b
@@ -1397,6 +1578,7 @@ class TestLangChainInstrumentor(TestCase):
             generations=[ChatGeneration(message=AIMessage(content="ok"), generation_info={"finish_reason": "stop"})],
             llm_output={
                 "model_name": "test",
+                "id": " test-response-id ",
                 "token_usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
             },
         )
@@ -1552,6 +1734,7 @@ class TestLangChainInstrumentor(TestCase):
             with self.subTest(**subtest_kwargs):
                 self.span_exporter.clear()
                 expected_request_attributes = {}
+                expected_response_attributes = {}
 
                 if model_cls is ChatOpenAI:
                     use_responses_api = init_kwargs["use_responses_api"]
@@ -1581,7 +1764,11 @@ class TestLangChainInstrumentor(TestCase):
                             **chat_completions_kwargs,
                         ).invoke(messages)
 
-                    call_mock_llm("openai", invoke_llm_callback=invoke_openai)
+                    call_mock_llm("openai", invoke_llm_callback=invoke_openai, model=" gpt-5.6-sol ")
+                    expected_response_attributes = {
+                        GEN_AI_RESPONSE_MODEL: "gpt-5.6-sol",
+                        GEN_AI_RESPONSE_ID: "resp-mock" if use_responses_api else "chatcmpl-mock",
+                    }
                     expected_request_attributes = {
                         GEN_AI_REQUEST_MODEL: "gpt-5.6-sol",
                         GEN_AI_REQUEST_TEMPERATURE: 1.0,
@@ -1616,7 +1803,11 @@ class TestLangChainInstrumentor(TestCase):
                         llm._client = client
                         llm.invoke(messages)
 
-                    call_mock_llm("anthropic", invoke_llm_callback=invoke_anthropic)
+                    call_mock_llm("anthropic", invoke_llm_callback=invoke_anthropic, model=" claude-fable-5 ")
+                    expected_response_attributes = {
+                        GEN_AI_RESPONSE_MODEL: "claude-fable-5",
+                        GEN_AI_RESPONSE_ID: "msg_mock",
+                    }
                     expected_request_attributes = {
                         GEN_AI_REQUEST_MODEL: "claude-opus-5",
                         GEN_AI_REQUEST_TEMPERATURE: 1.0,
@@ -1640,6 +1831,12 @@ class TestLangChainInstrumentor(TestCase):
                         ).invoke(messages)
 
                     call_mock_llm("bedrock", invoke_llm_callback=invoke_bedrock)
+                    expected_response_attributes = {
+                        GEN_AI_RESPONSE_MODEL: "anthropic.claude-fable-5",
+                        # Converse's standard response has no completion ID.
+                        # https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html
+                        GEN_AI_RESPONSE_ID: None,
+                    }
                     expected_request_attributes = {
                         GEN_AI_REQUEST_MODEL: "anthropic.claude-fable-5",
                         GEN_AI_REQUEST_TEMPERATURE: 0.7,
@@ -1649,6 +1846,10 @@ class TestLangChainInstrumentor(TestCase):
                         GEN_AI_REQUEST_STOP_SEQUENCES: ("STOP",),
                     }
                 else:
+                    expected_response_attributes = {
+                        GEN_AI_RESPONSE_MODEL: "test",
+                        GEN_AI_RESPONSE_ID: "test-response-id",
+                    }
                     llm = model_cls(**init_kwargs)
                     with (
                         patch.object(type(llm), "_generate", return_value=fake_result),
@@ -1748,8 +1949,141 @@ class TestLangChainInstrumentor(TestCase):
                 validate_otel_genai_schema(json.loads(attrs[GEN_AI_INPUT_MESSAGES]), "gen-ai-input-messages")
                 validate_otel_genai_schema(json.loads(attrs[GEN_AI_OUTPUT_MESSAGES]), "gen-ai-output-messages")
                 self.assertEqual(attrs.get(GEN_AI_RESPONSE_FINISH_REASONS), ("stop",))
-                for attribute, value in expected_request_attributes.items():
+                for attribute, value in {**expected_request_attributes, **expected_response_attributes}.items():
                     self.assertEqual(attrs.get(attribute), value)
+
+    def test_llm_span_records_tool_definitions(self):
+        from langchain_anthropic import ChatAnthropic
+        from langchain_aws import ChatBedrock, ChatBedrockConverse
+        from langchain_cohere import ChatCohere
+        from langchain_core.utils.function_calling import convert_to_openai_tool
+        from langchain_deepseek import ChatDeepSeek
+        from langchain_google_genai import ChatGoogleGenerativeAI
+        from langchain_groq import ChatGroq
+        from langchain_mistralai import ChatMistralAI
+        from langchain_openai import AzureChatOpenAI, ChatOpenAI
+        from langchain_xai import ChatXAI
+        from pydantic import BaseModel
+
+        class Address(BaseModel):
+            street: str
+            city: str
+
+        class Item(BaseModel):
+            sku: str
+            ship_to: Address
+
+        @tool
+        def get_weather(city: str) -> str:
+            """Get the weather for a city."""
+            return "sunny"
+
+        @tool
+        def create_order(items: list[Item]) -> str:
+            """Create an order."""
+            return "created"
+
+        fake_result = ChatResult(
+            generations=[ChatGeneration(message=AIMessage(content="ok"), generation_info={"finish_reason": "stop"})]
+        )
+        # The same two tools as raw request entries, for the cases that bypass bind_tools.
+        functions = [convert_to_openai_tool(t)["function"] for t in (get_weather, create_order)]
+        anthropic_tools = [
+            {"name": f["name"], "description": f["description"], "input_schema": f["parameters"]} for f in functions
+        ]
+
+        def bind_tools(llm):
+            return llm.bind_tools([get_weather, create_order])
+
+        # Each provider puts bound tools into invocation_params in its own format. _generate is stubbed because
+        # invocation_params are built and passed to on_chat_model_start before it runs.
+        cases = [
+            ("ChatOpenAI", ChatOpenAI(model="gpt-4o", api_key="fake", use_responses_api=False), bind_tools),
+            (
+                "ChatOpenAI responses",
+                ChatOpenAI(model="gpt-4o", api_key="fake", use_responses_api=True),
+                bind_tools,
+            ),
+            (
+                "AzureChatOpenAI",
+                AzureChatOpenAI(
+                    model="gpt-4o",
+                    api_key="fake",
+                    azure_endpoint="https://fake.openai.azure.com",
+                    api_version="2024-10-21",
+                ),
+                bind_tools,
+            ),
+            ("ChatDeepSeek", ChatDeepSeek(model="deepseek-chat", api_key="fake"), bind_tools),
+            ("ChatXAI", ChatXAI(model="grok-4", api_key="fake"), bind_tools),
+            ("ChatMistralAI", ChatMistralAI(model="mistral-large-latest", api_key="fake"), bind_tools),
+            ("ChatGroq", ChatGroq(model="llama-3.3-70b-versatile", api_key="fake"), bind_tools),
+            (
+                "ChatGoogleGenerativeAI",
+                ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key="fake"),
+                bind_tools,
+            ),
+            # Cohere passes ToolV2 pydantic objects instead of dicts.
+            ("ChatCohere", ChatCohere(model="command-a-03-2025", cohere_api_key="fake"), bind_tools),
+            ("ChatAnthropic", ChatAnthropic(model="claude-3-5-sonnet-latest", api_key="fake"), bind_tools),
+            # InvokeModel with Claude uses the Anthropic format.
+            (
+                "ChatBedrock",
+                ChatBedrock(model_id="anthropic.claude-3-haiku-20240307-v1:0", region_name="us-east-1"),
+                bind_tools,
+            ),
+            (
+                "ChatBedrockConverse",
+                ChatBedrockConverse(model="anthropic.claude-3-haiku-20240307-v1:0", region_name="us-east-1"),
+                bind_tools,
+            ),
+            # Provider built-in tools are not function tools and are left out.
+            (
+                "ChatAnthropic built-in tool",
+                ChatAnthropic(model="claude-3-5-sonnet-latest", api_key="fake"),
+                lambda llm: llm.bind(tools=[{"type": "web_search_20250305", "name": "web_search"}, *anthropic_tools]),
+            ),
+            # Legacy OpenAI function calling.
+            (
+                "ChatOpenAI legacy functions",
+                ChatOpenAI(model="gpt-4o", api_key="fake", use_responses_api=False),
+                lambda llm: llm.bind(functions=functions),
+            ),
+            # Tools passed through Bedrock additional_model_request_fields, read from the model config.
+            (
+                "ChatBedrockConverse additional_model_request_fields",
+                ChatBedrockConverse(
+                    model="anthropic.claude-3-haiku-20240307-v1:0",
+                    region_name="us-east-1",
+                    additional_model_request_fields={"tools": anthropic_tools},
+                ),
+                lambda llm: llm,
+            ),
+        ]
+
+        for label, llm, bind in cases:
+            with self.subTest(case=label):
+                self.span_exporter.clear()
+                with (
+                    patch.object(type(llm), "_generate", return_value=fake_result),
+                    patch.object(type(llm), "_should_stream", return_value=False),
+                ):
+                    bind(llm).invoke("hi")
+
+                (span,) = [s for s in self.span_exporter.get_finished_spans() if s.name.startswith("chat")]
+                tool_defs = json.loads(span.attributes[GEN_AI_TOOL_DEFINITIONS])
+                validate_otel_genai_schema(tool_defs, "gen-ai-tool-definitions")
+                self.assertEqual([d["name"] for d in tool_defs], ["get_weather", "create_order"])
+                self.assertEqual({d["type"] for d in tool_defs}, {"function"})
+                self.assertEqual(tool_defs[0]["description"], "Get the weather for a city.")
+                self.assertIn("city", tool_defs[0]["parameters"]["properties"])
+                if label == "ChatCohere":
+                    # langchain-cohere keeps only top-level property types when it converts the tool, so the
+                    # request it sends has no nested schema to record.
+                    continue
+                # Nested schemas survive serialization: items[] -> Item.ship_to -> Address.street
+                item = tool_defs[1]["parameters"]["properties"]["items"]["items"]
+                self.assertEqual(item["properties"]["ship_to"]["properties"]["street"]["type"], "string")
 
     def test_provider_extracted_from_serialized_id(self):
         FakeChatModel = self.FakeChatModel

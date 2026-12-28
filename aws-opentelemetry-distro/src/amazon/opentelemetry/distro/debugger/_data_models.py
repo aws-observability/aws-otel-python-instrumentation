@@ -548,6 +548,12 @@ class FunctionBreakpointSet:
         wrapped_function: Reference to wrapped function (creates span)
         code_object: Code object for line breakpoint monitoring
         is_instrumented: Whether instrumentation has been applied
+        engine_function_level: True when function-level (line 0) instrumentation was
+            armed in place by the instrumentation engine (code rewrite / sys.monitoring).
+            Nothing was setattr'd onto the module or class on that path, so removal and
+            rollback must disarm via the engine and must NOT call
+            FunctionWrapper.restore_function (which would replace a staticmethod /
+            classmethod descriptor with the raw function).
         states: Dict mapping breakpoint_key to BreakpointState
     """
 
@@ -561,6 +567,7 @@ class FunctionBreakpointSet:
     wrapped_function: Optional[Callable] = None
     code_object: Optional[CodeType] = None
     is_instrumented: bool = False
+    engine_function_level: bool = False
 
     # Breakpoint states (preserved across updates)
     states: Dict[str, BreakpointState] = field(default_factory=dict)

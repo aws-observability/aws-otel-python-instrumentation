@@ -14,11 +14,78 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 - fix(openai-agents): record built-in tools (web search, file search, code interpreter, ...) with a `name` in
   `gen_ai.tool.definitions`, defaulting to the tool's type, so the attribute conforms to the semantic convention schema
   ([#967](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/967))
+- fix: Application Signals now falls back to the stable OpenTelemetry semantic convention attributes when the legacy
+  ones are absent: `server.address`/`server.port`, `network.peer.address`/`network.peer.port` and `url.full` for
+  RemoteService, `url.full` and `http.request.method` for RemoteOperation, `http.response.status_code` for
+  error/fault metrics and adaptive sampling, `db.system.name`/`db.operation.name`/`db.query.text`/`db.namespace` for
+  database spans, and `messaging.operation.type` for messaging spans. Legacy attributes still take precedence.
+  ([#1012](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1012))
+- fix(crewai): record `gen_ai.tool.definitions` on chat spans from the tools CrewAI sends, not the serialized copy in
+  `LLMCallStartedEvent.tools`.
+  ([#996](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/996))
+- fix(langchain): record each tool call once when it appears in both message content and the tool call list
+  ([#968](https://github.com/aws-observability/aws-otel-python-instrumentation/issues/968))
+- fix: the operator auto-instrumentation image skips auto-instrumentation instead of breaking the application when it
+  cannot start safely, for example on Python older than 3.10, using the OpenTelemetry Packaging bootstrap
+  ([#986](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/986))
+- fix: when auto-instrumentation in the operator image fails to initialize, it now undoes everything it started
+  (instrumentation patches, SDK threads and providers, ServiceEvents, Dynamic Instrumentation, import hooks and its
+  modules) so the application runs as if it was never injected; every skip is recorded with a reason code in
+  `.results/<container>` and one `[aws-instrumentation]` stderr line, and removes the operator's variables
+  ([#1002](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1002))
+- fix: the operator auto-instrumentation image no longer replaces an application's own general libraries (urllib3,
+  requests, certifi, ...) with its bundled versions, and the SDK no longer runs on the application's: the SDK imports
+  private copies of them (`_adot_private`), and the originals come after the application's packages, for applications
+  that import a library they never installed. The OpenTelemetry packages still come first. protobuf and psutil are
+  shared with the application, whose version wins; an application with protobuf older than 4.21 (older than 5 on
+  Python 3.14) is not instrumented, with reason `dependency_conflict`
+  ([#1002](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1002))
+
+## v0.24.0 - 2026-11-20
+- fix(langchain): report `stop` / `tool_call` / `length` instead of the raw Responses API status (`completed`)
+  in `gen_ai.response.finish_reasons` with langchain-openai >= 1.8.5, using LangChain's `normalized_finish_reason`
+  ([#983](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/983))
+- feat: in Amazon Bedrock AgentCore Runtime (`AWS_EXECUTION_ENV=AWS_BedrockAgentCore_Runtime`), default
+  `OTEL_PYTHON_ID_GENERATOR` to the new `snapshot_safe` ID generator. Like the upstream `random` generator, it
+  generates fully random trace and span IDs, but reads them from `os.urandom`, so sessions restored from the same
+  memory snapshot don't repeat IDs. An explicitly set `OTEL_PYTHON_ID_GENERATOR` still takes precedence.
+  ([#985](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/985))
+- fix: in Lambda, treat empty `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` values as
+  unset, so traces fall back to the X-Ray UDP exporter again instead of being dropped. A non-empty
+  `OTEL_EXPORTER_OTLP_ENDPOINT` still selects the OTLP exporter instead of X-Ray UDP, a behavior change
+  since v0.23.0 ([#562](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/562))
+  ([#987](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/987))
+
+## v0.23.0 - 2026-11-18
+- fix(crewai): record full tool definitions (name, description, and parameters) on CrewAI `chat`,
+  `invoke_agent`, and `invoke_workflow` spans
+  ([#972](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/972))
+- fix: add the experimental opt-in `OTEL_AWS_EXPERIMENTAL_LOGS_SIZE_ESTIMATE_UNLIMITED_DEPTH=true` to include
+  content nested beyond three levels when estimating CloudWatch Logs batch sizes. The default depth remains 3.
+  This interim workaround reduces depth-related underestimation while legacy Gen AI log paths are migrated.
+  ([#944](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/944))
+
+- feat: support disabling Bedrock SDK instrumentation
+  Setting `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS=bedrock` skips SDK telemetry from Bedrock GenAI operations
+  in botocore and aiobotocore, while keeping AgentCore and other AWS services instrumented.
+  ([#976](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/976))
+- fix(langchain): resolve response model and ID from generation metadata
+  ([#974](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/974))
+- feat: add CrewAI LiteAgent support. The CrewAI instrumentor now handles the `LiteAgentExecution*` events emitted
+  by standalone `Agent.kickoff()` / `kickoff_async()`, so these runs produce an `invoke_agent` span and their LLM
+  and tool spans stay in the caller's trace instead of each starting a new trace.
+  ([#955](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/955))
+- fix: prevent the GenAI nested CLIENT span processor from retaining state for remote or untracked parents,
+  abandoned spans, or children that end after their parents.
+  ([#971](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/971))
 - fix: CrewAI error spans now set `error.type` to the exception class (for example `TimeoutError`), or `_OTHER`
   when it is unknown, instead of the full error message. The message could contain task descriptions, tool
   arguments or provider details, and made `error.type` unusable for grouping errors. The message is still
   recorded as the span status description.
   ([#962](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/962))
+- fix(langchain): record `gen_ai.tool.definitions` (name, description, and parameters) on LangChain/LangGraph
+  LLM spans for tools bound to the model, matching the upstream OpenTelemetry LangChain instrumentation
+  ([#966](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/966))
 - fix: in Lambda, treat `OTEL_EXPORTER_OTLP_ENDPOINT` as a custom trace endpoint, as the OTLP exporter
   spec requires. Setting only the generic endpoint previously fell back to the X-Ray UDP exporter, so
   traces never reached the configured collector

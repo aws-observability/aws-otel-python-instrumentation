@@ -1,9 +1,19 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import json
+import math
+import subprocess
+import sys
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
+from textwrap import dedent
+from threading import Event
 from unittest import TestCase
 from unittest.mock import Mock
 
 from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils import (
+    DictWithLock,
     content_to_parts,
     first_not_none,
     get_value,
@@ -20,6 +30,97 @@ from opentelemetry.trace import set_span_in_context
 
 
 class TestInstrumentationUtils(TestCase):
+    def test_dict_with_lock_update_if_present_does_not_create_missing_entry(self):
+        state = DictWithLock()
+        updater = Mock()
+
+        self.assertFalse(state.update_if_present("missing", updater))
+
+        updater.assert_not_called()
+        self.assertEqual(len(state), 0)
+
+    def test_dict_with_lock_update_if_present_updates_existing_value(self):
+        state = DictWithLock()
+        state.put("parent", set())
+
+        self.assertTrue(state.update_if_present("parent", lambda operations: operations.add("chat")))
+
+        self.assertEqual(state.pop("parent"), {"chat"})
+
+    def test_dict_with_lock_update_if_present_blocks_parent_cleanup(self):
+        state = DictWithLock()
+        state.put("parent", set())
+        updater_started = Event()
+        release_updater = Event()
+
+        def update(operations):
+            updater_started.set()
+            if not release_updater.wait(timeout=5):
+                raise TimeoutError("Updater was not released")
+            operations.add("chat")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            update_result = pool.submit(state.update_if_present, "parent", update)
+            try:
+                self.assertTrue(updater_started.wait(timeout=5))
+                # Check the lock from another thread while the updater is paused.
+                acquired = state._lock.acquire(blocking=False)  # pylint: disable=protected-access
+                if acquired:
+                    state._lock.release()  # pylint: disable=protected-access
+                self.assertFalse(acquired)
+                cleanup_result = pool.submit(state.pop, "parent")
+                self.assertFalse(cleanup_result.done())
+            finally:
+                release_updater.set()
+
+            self.assertTrue(update_result.result(timeout=5))
+            self.assertEqual(cleanup_result.result(timeout=5), {"chat"})
+        self.assertEqual(len(state), 0)
+
+    def test_dict_with_lock_get_dict_returns_independent_values(self):
+        state = DictWithLock()
+        state.put("parent", {"chat"})
+
+        snapshot = state.get_dict(frozenset)
+        state.update_if_present("parent", lambda operations: operations.add("embeddings"))
+        state.clear()
+
+        self.assertEqual(snapshot, {"parent": frozenset({"chat"})})
+        self.assertEqual(len(state), 0)
+
+    def test_dict_with_lock_get_dict_handles_weak_reference_cleanup(self):
+        # Run GC in a subprocess so a lock regression cannot hang the test suite.
+        script = dedent(
+            """
+            import gc
+            import weakref
+            from unittest.mock import Mock
+            from amazon.opentelemetry.distro.instrumentation.common.instrumentation_utils import DictWithLock
+
+            gc.disable()
+            def collect_and_map(span_ref):
+                gc.collect()
+                return span_ref() is None
+
+            for get_snapshot in (False, True):
+                state = DictWithLock()
+                value = Mock()
+                value.cycle = value
+                value_ref = weakref.ref(value, lambda _: state.pop("span"))
+                state.put("span", value_ref)
+                del value
+
+                if get_snapshot:
+                    assert state.get_dict(collect_and_map) == {"span": True}
+                else:
+                    assert state.update_if_present("span", collect_and_map)
+                assert value_ref() is None
+                assert len(state) == 0
+            """
+        )
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_first_not_none_and_get_value(self):
         object_source = Mock()
         object_source.temperature = 0.0
@@ -54,6 +155,16 @@ class TestInstrumentationUtils(TestCase):
         result = serialize_to_json_string(deep, max_depth=2)
         self.assertIn("...", result)
 
+    def test_serialize_unlimited_depth(self):
+        deep = {"a": {"b": {"c": {"d": "value"}}}}
+        self.assertEqual(json.loads(serialize_to_json_string(deep, max_depth=sys.maxsize)), deep)
+        self.assertIn("...", serialize_to_json_string(deep, max_depth=2))
+
+    def test_serialize_unlimited_depth_stops_on_self_reference(self):
+        cyclic = {"name": "tool"}
+        cyclic["self"] = cyclic
+        self.assertEqual(serialize_to_json_string(cyclic, max_depth=sys.maxsize), '"..."')
+
     def test_serialize_nested_structures(self):
         data = {"items": [{"name": "test", "nested": {"deep": True}}]}
         result = serialize_to_json_string(data, max_depth=5)
@@ -66,16 +177,30 @@ class TestInstrumentationUtils(TestCase):
             call_count[0] += 1
             return wrapped_fn(*args, **kwargs)
 
-        try_wrap("json", "dumps", wrapper)
+        self.assertTrue(try_wrap("json", "dumps", wrapper))
         json.dumps({"test": True})
         self.assertEqual(call_count[0], 1)
         try_unwrap(json, "dumps")
 
     def test_try_wrap_nonexistent_module(self):
-        try_wrap("nonexistent_module_xyz_123", "func", lambda *a, **k: None)
+        self.assertFalse(try_wrap("nonexistent_module_xyz_123", "func", lambda *a, **k: None))
 
     def test_try_wrap_with_should_wrap_false(self):
-        try_wrap("json", "dumps", lambda *a, **k: None, should_wrap=lambda: False)
+        self.assertFalse(try_wrap("json", "dumps", lambda *a, **k: None, should_wrap=lambda: False))
+
+    def test_serialize_non_finite_floats_as_strings(self):
+        data = {"inf": float("inf"), "neg": [float("-inf")], "nested": {"nan": (1.5, float("nan"))}}
+        result = serialize_to_json_string(data)
+        self.assertEqual(
+            json.loads(result, parse_constant=self._reject_json_constant),
+            {"inf": "Infinity", "neg": ["-Infinity"], "nested": {"nan": [1.5, "NaN"]}},
+        )
+        self.assertEqual(serialize_to_json_string(float("inf")), '"Infinity"')
+        self.assertEqual(serialize_to_json_string(float("nan")), '"NaN"')
+
+    @staticmethod
+    def _reject_json_constant(constant: str) -> None:
+        raise ValueError(f"{constant} is not valid JSON")
 
     def test_serialize_non_serializable(self):
         obj = object()
@@ -104,6 +229,20 @@ class TestInstrumentationUtils(TestCase):
         self.assertEqual(to_tool_attribute_value(3.14), 3.14)
         self.assertEqual(to_tool_attribute_value(True), True)
         self.assertEqual(to_tool_attribute_value(b"raw"), b"raw")
+
+    def test_to_tool_attribute_value_non_finite_floats_as_strings(self):
+        result = to_tool_attribute_value({"score": float("nan"), "bounds": (float("-inf"), 1.5, float("inf"))})
+        self.assertEqual(
+            json.loads(result, parse_constant=self._reject_json_constant),
+            {"score": "NaN", "bounds": ["-Infinity", 1.5, "Infinity"]},
+        )
+        # A bare float is a valid attribute value as it is
+        self.assertTrue(math.isinf(to_tool_attribute_value(float("inf"))))
+
+    def test_to_tool_attribute_value_self_reference(self):
+        cyclic = {}
+        cyclic["self"] = cyclic
+        self.assertEqual(to_tool_attribute_value(cyclic), str(cyclic))
 
     def test_to_tool_attribute_value_none(self):
         self.assertIsNone(to_tool_attribute_value(None))
