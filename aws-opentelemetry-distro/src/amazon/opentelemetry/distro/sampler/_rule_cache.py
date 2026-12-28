@@ -9,7 +9,10 @@ from typing import Callable, Dict, List, Optional, Sequence
 from cachetools import TTLCache
 
 from amazon.opentelemetry.distro._aws_attribute_keys import AWS_LOCAL_OPERATION
-from amazon.opentelemetry.distro._aws_span_processing_util import _generate_ingress_operation
+from amazon.opentelemetry.distro._aws_span_processing_util import (
+    _generate_ingress_operation,
+    get_attribute_with_fallback,
+)
 from amazon.opentelemetry.distro.sampler._aws_sampling_result import _AwsSamplingResult
 from amazon.opentelemetry.distro.sampler._aws_xray_adaptive_sampling_config import (
     _AnomalyConditions,
@@ -28,6 +31,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, StatusCode
 from opentelemetry.sdk.trace.sampling import SamplingResult
 from opentelemetry.semconv._incubating.attributes.http_attributes import HTTP_STATUS_CODE
+from opentelemetry.semconv.attributes.http_attributes import HTTP_RESPONSE_STATUS_CODE
 from opentelemetry.semconv.resource import ResourceAttributes
 from opentelemetry.trace import Link, SpanKind, get_current_span
 from opentelemetry.trace.span import TraceState
@@ -219,7 +223,7 @@ class _RuleCache:
     ) -> "_AnomalyDetectionResult":
         should_boost_sampling: bool = False
         should_capture_anomaly_span: bool = False
-        status_code: int = span.attributes.get(HTTP_STATUS_CODE)
+        status_code: int = get_attribute_with_fallback(span, HTTP_STATUS_CODE, HTTP_RESPONSE_STATUS_CODE)
 
         anomaly_conditions: List[_AnomalyConditions] = (
             self._adaptive_sampling_config.anomaly_conditions if self._adaptive_sampling_config else None
