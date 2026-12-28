@@ -5,7 +5,10 @@ from typing import Callable, Dict, Optional
 from typing_extensions import override
 
 from amazon.opentelemetry.distro._aws_attribute_keys import AWS_REMOTE_SERVICE
-from amazon.opentelemetry.distro._aws_span_processing_util import apply_operation_path_span_name
+from amazon.opentelemetry.distro._aws_span_processing_util import (
+    apply_operation_path_span_name,
+    get_attribute_with_fallback,
+)
 from amazon.opentelemetry.distro.metric_attribute_generator import MetricAttributeGenerator
 from amazon.opentelemetry.distro.sampler.aws_xray_remote_sampler import AwsXRayRemoteSampler
 from opentelemetry.context import Context
@@ -16,6 +19,7 @@ from opentelemetry.sdk.trace.sampling import Sampler
 from opentelemetry.semconv.trace import SpanAttributes
 
 _HTTP_STATUS_CODE = SpanAttributes.HTTP_STATUS_CODE
+_HTTP_RESPONSE_STATUS_CODE = SpanAttributes.HTTP_RESPONSE_STATUS_CODE
 _NANOS_TO_MILLIS: float = 1_000_000.0
 
 # Constants for deriving error and fault metrics
@@ -120,7 +124,7 @@ class AwsSpanMetricsProcessor(SpanProcessor):
         # The logic to record error and fault should be kept in sync with the aws-xray exporter whenever possible except
         # for the throttle.
         # https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/exporter/awsxrayexporter/internal/translator/cause.go#L121-L160
-        http_status_code: int = span.attributes.get(_HTTP_STATUS_CODE)
+        http_status_code: int = get_attribute_with_fallback(span, _HTTP_STATUS_CODE, _HTTP_RESPONSE_STATUS_CODE)
         status_code: StatusCode = span.status.status_code
 
         if _is_not_error_or_fault(http_status_code):
