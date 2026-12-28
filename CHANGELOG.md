@@ -11,6 +11,9 @@ For any change that affects end users of this package, please add an entry under
 If your change does not need a CHANGELOG entry, add the "skip changelog" label to your PR.
 
 ## Unreleased
+- fix(openai-agents): record built-in tools (web search, file search, code interpreter, ...) with a `name` in
+  `gen_ai.tool.definitions`, defaulting to the tool's type, so the attribute conforms to the semantic convention schema
+  ([#967](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/967))
 - feat: the operator auto-instrumentation image's opt-in crash-loop guard
   (`OTEL_AWS_INSTRUMENTATION_GUARD_ENABLED=true`): in a Kubernetes container whose last two runs ended within 100
   seconds of the SDK starting, the SDK is skipped for the rest of the pod's life, and given back if the application
