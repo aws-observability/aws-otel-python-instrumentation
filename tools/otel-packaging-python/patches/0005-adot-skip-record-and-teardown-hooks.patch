@@ -26,10 +26,10 @@
 +        return None
 +
 +
-+def _log_cannot_auto_instrument_warning(reason, code="bootstrap_error"):
-+    # ADOT patch 0005: every caller names its reason code, and the hooks report the skip. Without them, the warning
-+    # below (patch 0004: the program only, never its arguments).
-+    if _adot_hook("skip", code, reason):
++def _log_cannot_auto_instrument_warning(reason, code="bootstrap_error", source="startup check"):
++    # ADOT patch 0005: every caller names its reason code, and the hooks report the skip and what decided it. Without
++    # them, the warning below (patch 0004: the program only, never its arguments).
++    if _adot_hook("skip", code, reason, source):
 +        return
      # ADOT patch 0004: name the program only. The full command line can carry secrets (--db-password ...), and this
      # line goes to stderr, from where it is usually collected into the application's logs.
@@ -72,8 +72,17 @@
          return
  
      # Check every requirement, not just up to the first conflict.
-@@ -566,6 +593,8 @@
+@@ -564,8 +591,17 @@
+         # ADOT patch 0003: do not set OTEL_{TRACES,METRICS,LOGS}_EXPORTER. The upstream bundle selects its vendored
+         # pure-Python exporters here, which the ADOT payload does not contain; the ADOT distro sets its own defaults,
          # and only if these are still unset.
++        # ADOT patch 0005: the crash-loop guard. In a container whose runs keep ending soon after the SDK starts, it
++        # returns why, and the SDK is skipped like any other skip.
++        guard_detail = _adot_hook("guard_decision")
++        if guard_detail:
++            _self_deactivate(current_site)
++            _log_cannot_auto_instrument_warning(guard_detail, "repeated_failures", "crash-loop guard")
++            return
          try:
              _log_debug("importing and initializing the Python auto-instrumentation now")
 +            # ADOT patch 0005: record the state initialization starts from, so that a failure can return to it.
@@ -81,7 +90,7 @@
              from opentelemetry.instrumentation import auto_instrumentation
              # swallow_exceptions=False is what makes the handler below reachable.
              # initialize() defaults to logging any failure of the distro, the
-@@ -576,14 +605,19 @@
+@@ -576,14 +612,19 @@
              # opentelemetry-instrumentation 0.55b0.
              auto_instrumentation.initialize(swallow_exceptions=False)
          except Exception as e:
@@ -103,7 +112,7 @@
  
  
  # Every guard above exists to leave the process in a known state, and an
-@@ -598,7 +632,7 @@
+@@ -598,7 +639,7 @@
      try:
          _log_cannot_auto_instrument_warning(
              "unexpected error while deciding whether to auto-instrument: {}: {}".format(
