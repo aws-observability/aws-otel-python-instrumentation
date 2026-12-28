@@ -12,6 +12,7 @@ from conftest import (
     STATE_SCRIPT,
     TOOL_DIRECTORY,
     operator_pythonpath,
+    python_image,
     run_in_container,
     run_python,
 )
@@ -59,7 +60,10 @@ def test_deactivates_when_the_bootstrap_is_missing(payload):
     (payload / "_otel_packaging_sitecustomize.py").unlink()
     state, stderr = run_python(operator_pythonpath(payload))
     assert not state["initialized"]
-    assert "cannot auto-instrument Python process: cannot run" in stderr
+    assert stderr.startswith(
+        "[aws-instrumentation] SDK skipped: reason=bootstrap_error "
+        'detail="cannot run _otel_packaging_sitecustomize.py: FileNotFoundError:'
+    )
     assert _entries_inside(state["sys_path"], payload) == []
     assert state["pythonpath"] == ""
     assert state["prefix"] == ""
@@ -100,7 +104,7 @@ def test_old_interpreters_start_without_the_payload(payload, tmp_path, version):
         "print(repr(os.environ.get('PYTHONPATH')))"
     )
     result = run_in_container(
-        f"python:{version}-slim",
+        python_image(version),
         ["python", "-c", script],
         env={"PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"},
         copy_in=[(payload, mount), (app, "/app")],
@@ -108,3 +112,15 @@ def test_old_interpreters_start_without_the_payload(payload, tmp_path, version):
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == ["application", "[]", "'/app'"]
     assert f"unsupported Python version: {version}" in result.stderr
+
+
+def test_fallback_line_quotes_the_detail_like_the_hooks(payload):
+    # Without the hooks either, the shim writes the line itself, in the same key=value format.
+    (payload / "_otel_packaging_sitecustomize.py").unlink()
+    (payload / "_adot_hooks.py").unlink()
+    _, stderr = run_python(operator_pythonpath(payload))
+    assert stderr.startswith(
+        "[aws-instrumentation] SDK skipped: reason=bootstrap_error "
+        'detail="cannot run _otel_packaging_sitecustomize.py: FileNotFoundError:'
+    )
+    assert stderr.rstrip().endswith('"')

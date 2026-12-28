@@ -11,6 +11,12 @@ For any change that affects end users of this package, please add an entry under
 If your change does not need a CHANGELOG entry, add the "skip changelog" label to your PR.
 
 ## Unreleased
+- fix: Application Signals now falls back to the stable OpenTelemetry semantic convention attributes when the legacy
+  ones are absent: `server.address`/`server.port`, `network.peer.address`/`network.peer.port` and `url.full` for
+  RemoteService, `url.full` and `http.request.method` for RemoteOperation, `http.response.status_code` for
+  error/fault metrics and adaptive sampling, `db.system.name`/`db.operation.name`/`db.query.text`/`db.namespace` for
+  database spans, and `messaging.operation.type` for messaging spans. Legacy attributes still take precedence.
+  ([#1012](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1012))
 - fix(crewai): record `gen_ai.tool.definitions` on chat spans from the tools CrewAI sends, not the serialized copy in
   `LLMCallStartedEvent.tools`.
   ([#996](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/996))
@@ -19,6 +25,18 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 - fix: the operator auto-instrumentation image skips auto-instrumentation instead of breaking the application when it
   cannot start safely, for example on Python older than 3.10, using the OpenTelemetry Packaging bootstrap
   ([#986](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/986))
+- fix: when auto-instrumentation in the operator image fails to initialize, it now undoes everything it started
+  (instrumentation patches, SDK threads and providers, ServiceEvents, Dynamic Instrumentation, import hooks and its
+  modules) so the application runs as if it was never injected; every skip is recorded with a reason code in
+  `.results/<container>` and one `[aws-instrumentation]` stderr line, and removes the operator's variables
+  ([#1002](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1002))
+- fix: the operator auto-instrumentation image no longer replaces an application's own general libraries (urllib3,
+  requests, certifi, ...) with its bundled versions, and the SDK no longer runs on the application's: the SDK imports
+  private copies of them (`_adot_private`), and the originals come after the application's packages, for applications
+  that import a library they never installed. The OpenTelemetry packages still come first. protobuf and psutil are
+  shared with the application, whose version wins; an application with protobuf older than 4.21 (older than 5 on
+  Python 3.14) is not instrumented, with reason `dependency_conflict`
+  ([#1002](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1002))
 
 ## v0.24.0 - 2026-11-20
 - fix(langchain): report `stop` / `tool_call` / `length` instead of the raw Responses API status (`completed`)
