@@ -300,7 +300,8 @@ def test_application_protobuf_older_than_our_sdk_supports_is_skipped_with_its_re
     # The minimum that applies on this Python: protobuf 5 from Python 3.14 on.
     minimum = ">=5" if sys.version_info >= (3, 14) else ">=4.21"
     assert (
-        '[aws-instrumentation] SDK skipped: reason=dependency_conflict detail="dependency conflicts: protobuf '
+        "[aws-instrumentation] SDK skipped by startup check: reason=dependency_conflict "
+        'detail="dependency conflicts: protobuf '
         f'(requires {minimum}, found 3.20.3)"'
     ) in stderr
 

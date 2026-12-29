@@ -61,7 +61,7 @@ def test_deactivates_when_the_bootstrap_is_missing(payload):
     state, stderr = run_python(operator_pythonpath(payload))
     assert not state["initialized"]
     assert stderr.startswith(
-        "[aws-instrumentation] SDK skipped: reason=bootstrap_error "
+        "[aws-instrumentation] SDK skipped by startup check: reason=bootstrap_error "
         'detail="cannot run _otel_packaging_sitecustomize.py: FileNotFoundError:'
     )
     assert _entries_inside(state["sys_path"], payload) == []
@@ -120,7 +120,7 @@ def test_fallback_line_quotes_the_detail_like_the_hooks(payload):
     (payload / "_adot_hooks.py").unlink()
     _, stderr = run_python(operator_pythonpath(payload))
     assert stderr.startswith(
-        "[aws-instrumentation] SDK skipped: reason=bootstrap_error "
+        "[aws-instrumentation] SDK skipped by startup check: reason=bootstrap_error "
         'detail="cannot run _otel_packaging_sitecustomize.py: FileNotFoundError:'
     )
     assert stderr.rstrip().endswith('"')
