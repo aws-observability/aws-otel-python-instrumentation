@@ -99,7 +99,9 @@ def _apply_botocore_propagator_patch() -> None:
 
 
 # Known issue in OpenTelemetry upstream botocore auto-instrumentation
-# TODO: Contribute fix upstream and remove from ADOT patch after the contribution
+# TODO: Remove this patch once ADOT upgrades to a release of
+# opentelemetry-instrumentation-botocore that includes
+# https://github.com/open-telemetry/opentelemetry-python-contrib/pull/5554
 def _apply_botocore_prepare_request_patch() -> None:
     """Botocore instrumentation patch for trace header injection
 
