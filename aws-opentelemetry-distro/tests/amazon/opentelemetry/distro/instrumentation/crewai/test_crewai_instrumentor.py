@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from copy import deepcopy
+from types import SimpleNamespace
 from typing import Annotated, Any, Callable, Dict, Literal, Optional, Sequence, Union
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -1722,7 +1723,130 @@ class TestCrewAIInstrumentor(TestCase):
 
         self.assertIsNotNone(self._find_span("invoke_workflow ToolErrCrew"))
         self.assertIsNotNone(self._find_span("invoke_agent ToolErr"))
+        tool_spans = self._spans("execute_tool bad_tool")
+        self.assertEqual(len(tool_spans), 1)
+        self.assertEqual(tool_spans[0].status.status_code, StatusCode.ERROR)
         self._assert_spans_all_ended()
+
+    def test_text_tool_failure_retries_share_one_span(self):
+        # With text tool calling, CrewAI's ToolUsage runs a tool that raises again (up to 3 attempts), emitting
+        # started and error events for each attempt. The LLM asked for one tool call, so there is one tool span.
+        invocations = []
+
+        @tool
+        def bad_tool(value: str) -> str:
+            """A tool that fails."""
+            invocations.append(value)
+            raise ValueError(f"Tool failed: {value}")
+
+        # A function calling LLM from CrewAI's OPENAI_BIGGER_MODELS lowers ToolUsage._max_parsing_attempts from 3 to 2,
+        # so the second attempt's error must end the span instead of waiting for a retry.
+        cases = [
+            {"use_async": False, "function_calling_model": None, "attempts": 3},
+            {"use_async": True, "function_calling_model": None, "attempts": 3},  # ToolUsage._ause retries separately
+            {"use_async": False, "function_calling_model": "gpt-4o", "attempts": 2},
+        ]
+        for case in cases:
+            with self.subTest(**case):
+                self.span_exporter.clear()
+                invocations.clear()
+                function_calling_llm = (
+                    LLM(model=case["function_calling_model"]) if case["function_calling_model"] else None
+                )
+                self._kickoff_text_tool_crew(bad_tool, case["use_async"], function_calling_llm)
+
+                # each attempt invokes the tool twice (with filtered, then unfiltered arguments)
+                self.assertEqual(len(invocations), case["attempts"] * 2, "CrewAI did not retry the failed tool call")
+                (tool_span,) = self._spans("execute_tool bad_tool")
+                self.assertEqual(tool_span.status.status_code, StatusCode.ERROR)
+                self.assertEqual(tool_span.status.description, "Tool failed: x")
+                self.assertEqual(tool_span.attributes[ERROR_TYPE], "ValueError")
+                self._assert_span_parent(tool_span, self._find_span("invoke_agent TextToolErr"))
+                self._assert_spans_all_ended()
+
+    def test_text_tool_retry_success_ends_span_ok(self):
+        invocations = []
+
+        @tool
+        def flaky_tool(value: str) -> str:
+            """A tool that fails before it succeeds."""
+            invocations.append(value)
+            # each ToolUsage attempt invokes the tool twice (with filtered, then unfiltered arguments) before it
+            # reports the error, so failing twice fails only the first attempt
+            if len(invocations) <= 2:
+                raise ValueError("temporarily unavailable")
+            return f"ok:{value}"
+
+        self._kickoff_text_tool_crew(flaky_tool)
+
+        self.assertEqual(len(invocations), 3)
+        (tool_span,) = self._spans("execute_tool flaky_tool")
+        self.assertEqual(tool_span.status.status_code, StatusCode.OK)
+        self.assertNotIn(ERROR_TYPE, tool_span.attributes)
+        self.assertIn("ok:x", tool_span.attributes[GEN_AI_TOOL_CALL_RESULT])
+        self._assert_spans_all_ended()
+
+    def test_tool_retry_is_not_continued_by_a_new_tool_usage_reusing_id(self):
+        # A pending retry is keyed by id() of the ToolUsage that failed. If that ToolUsage is freed without retrying,
+        # a new ToolUsage can get the same id(); its call must get its own span, not continue the failed call's span.
+        from crewai.tools.tool_usage import ToolUsage
+
+        handler = self.instrumentor._handler
+        failed_usage, new_usage = MagicMock(spec=ToolUsage), MagicMock(spec=ToolUsage)
+        failed_usage._max_parsing_attempts = new_usage._max_parsing_attempts = 3
+
+        def tool_event(event_id: str, **kwargs: Any) -> Any:
+            return SimpleNamespace(event_id=event_id, tool_name="t", tool_args={"value": "x"}, **kwargs)
+
+        handler._on_tool_start(failed_usage, tool_event("start-1", run_attempts=1))
+        handler._on_tool_error(
+            failed_usage, tool_event("error-1", run_attempts=1, started_event_id="start-1", error=ValueError("boom"))
+        )
+        # what a new ToolUsage at the failed one's address would find: the failed call's pending retry
+        pending_retries = handler._retrying_tool_usage_id_to_started_event_id
+        pending_retries.put(id(new_usage), pending_retries.pop(id(failed_usage)))
+        # run_attempts matches the pending retry's, so only the identity check tells the two ToolUsages apart
+        handler._on_tool_start(new_usage, tool_event("start-2", run_attempts=2))
+        handler._on_tool_finished(new_usage, tool_event("finish-2", started_event_id="start-2", output="ok"))
+
+        (new_span,) = self._spans("execute_tool t")
+        self.assertEqual(new_span.status.status_code, StatusCode.OK)
+        self.assertEqual(new_span.attributes[GEN_AI_TOOL_CALL_RESULT], "ok")
+        # the failed call's span is still open; end it as the crew's end would
+        handler._end_spans_for_root_event("start-1")
+        self.assertEqual(len(self._spans("execute_tool t")), 2)
+        self._assert_spans_all_ended()
+
+    def _kickoff_text_tool_crew(
+        self, crew_tool: Any, use_async: bool = False, function_calling_llm: Optional[Any] = None
+    ) -> None:
+        # one ReAct (text) tool call to crew_tool with {"value": "x"}, then a final answer
+        llm = LLM(model="openai/gpt-4", is_litellm=True)
+        llm.supports_function_calling = lambda: False
+        agent = Agent(
+            role="TextToolErr",
+            goal="Use the tool",
+            backstory="Agent.",
+            llm=llm,
+            tools=[crew_tool],
+            function_calling_llm=function_calling_llm,
+        )
+        task = Task(description="Use the tool.", expected_output="Result.", agent=agent)
+        crew = Crew(name="TextToolErrCrew", agents=[agent], tasks=[task])
+        action = f'Thought: I should use the tool.\nAction: {crew_tool.name}\nAction Input: {{"value": "x"}}'
+        responses = iter([self._mock_response(action), self._mock_response("Final Answer: Done.")])
+
+        async def mock_acompletion(*args, **kwargs):
+            return next(responses)
+
+        # crewai routes akickoff through either litellm.acompletion or sync litellm.completion, so patch both
+        with patch("litellm.completion", side_effect=lambda *args, **kwargs: next(responses)), patch(
+            "litellm.acompletion", side_effect=mock_acompletion
+        ):
+            if use_async:
+                asyncio.run(crew.akickoff())
+            else:
+                crew.kickoff()
 
     def test_large_message_payloads(self):
         @tool
@@ -2890,6 +3014,11 @@ class TestCrewAIInstrumentor(TestCase):
             len(self.instrumentor._handler._task_or_agent_id_to_started_llm_event_id._data),
             0,
             "Leaked entries in task_or_agent_id_to_started_llm_event_id map",
+        )
+        self.assertEqual(
+            len(self.instrumentor._handler._retrying_tool_usage_id_to_started_event_id._data),
+            0,
+            "Leaked entries in retrying_tool_usage_id_to_started_event_id map",
         )
 
     def _assert_tool_definitions(self, span: ReadableSpan, expected: list) -> None:
