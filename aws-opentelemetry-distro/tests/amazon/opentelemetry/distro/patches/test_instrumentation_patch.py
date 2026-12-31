@@ -5,9 +5,10 @@ import os
 import warnings
 from contextlib import asynccontextmanager, closing
 from importlib.metadata import PackageNotFoundError
+from itertools import product
 from typing import Any, Dict
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from aiobotocore.session import get_session as get_async_session
 from aiobotocore.stub import AioStubber
@@ -43,6 +44,8 @@ from amazon.opentelemetry.distro.semconv._incubating.attributes.gen_ai_attribute
     GEN_AI_MEMORY_ID,
     GEN_AI_RUNTIME_ID,
 )
+from opentelemetry import baggage, context
+from opentelemetry.baggage.propagation import W3CBaggagePropagator
 from opentelemetry.instrumentation.botocore import AiobotocoreInstrumentor, BotocoreInstrumentor
 from opentelemetry.instrumentation.botocore.extensions import (
     _AIOBOTOCORE_EXTENSIONS,
@@ -50,10 +53,14 @@ from opentelemetry.instrumentation.botocore.extensions import (
     bedrock_utils,
 )
 from opentelemetry.instrumentation.environment_variables import OTEL_PYTHON_DISABLED_INSTRUMENTATIONS
+from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.propagate import get_global_textmap
+from opentelemetry.propagators.aws.aws_xray_propagator import AwsXRayPropagator
+from opentelemetry.propagators.composite import CompositePropagator
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 from opentelemetry.semconv._incubating.attributes.aws_attributes import (
     AWS_BEDROCK_GUARDRAIL_ID,
     AWS_BEDROCK_KNOWLEDGE_BASE_ID,
@@ -66,6 +73,8 @@ from opentelemetry.semconv._incubating.attributes.aws_attributes import (
     AWS_STEP_FUNCTIONS_ACTIVITY_ARN,
     AWS_STEP_FUNCTIONS_STATE_MACHINE_ARN,
 )
+from opentelemetry.trace import SpanKind
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from opentelemetry.trace.span import Span
 
 _STREAM_ARN: str = "arn:aws:kinesis:us-west-2:000000000000:stream/streamName"
@@ -148,6 +157,12 @@ class TestInstrumentationPatch(TestCase):
         self._test_unpatched_botocore_instrumentation()
         self._test_unpatched_botocore_propagator()
         self._test_unpatched_starlette_instrumentation()
+        for use_async in (False, True):
+            asyncio.run(
+                self._test_apply_botocore_prepare_request_patch_merges_xray_trace_header(
+                    use_async, both_enabled=False, check_unpatched_upstream=True
+                )
+            )
 
         # Apply patches
         apply_instrumentation_patches()
@@ -155,6 +170,10 @@ class TestInstrumentationPatch(TestCase):
         # Validate patched upstream behaviour - important to detect downstream changes that may break instrumentation
         self._test_patched_botocore_instrumentation()
         self._test_patched_botocore_propagator()
+        for use_async, both_enabled in product((False, True), repeat=2):
+            asyncio.run(
+                self._test_apply_botocore_prepare_request_patch_merges_xray_trace_header(use_async, both_enabled)
+            )
         self._test_patched_starlette_instrumentation()
 
         # Apply patches
@@ -424,6 +443,215 @@ class TestInstrumentationPatch(TestCase):
             self.assertIn(AWS_AUTH_REGION, initial_attributes)
             self.assertEqual(initial_attributes[AWS_AUTH_REGION], "us-west-2")
             instrumentor.uninstrument()
+
+    # TODO: Remove this test with the patch once ADOT upgrades opentelemetry-instrumentation-botocore
+    # to a release that includes https://github.com/open-telemetry/opentelemetry-python-contrib/pull/5554
+    @patch.dict(os.environ, {"AWS_LAMBDA_FUNCTION_NAME": "test-function"})
+    async def _test_apply_botocore_prepare_request_patch_merges_xray_trace_header(
+        self, use_async, both_enabled, *, check_unpatched_upstream=False
+    ):
+        test_cases = [
+            "Root=1-11111111-111111111111111111111111;Parent=2222222222222222;Sampled=0;Lineage=2:abc:1",
+            "Root=1-11111111-111111111111111111111111;Parent=2222222222222222;Sampled=0",
+            "Extra=keep;Root=1-11111111-111111111111111111111111;Parent=2222222222222222;Sampled=0;Lineage=2:abc:1",
+        ]
+        lambda_trace_id, trace_id_without_lineage, trace_id_with_extra_field = test_cases
+        sdk_config = {"async_sdk": use_async, "both_enabled": both_enabled}
+        request_trace_id = "Root=1-33333333-333333333333333333333333;Lineage=5:def:2"
+
+        stale_headers = {
+            "traceparent": "00-11111111111111111111111111111111-2222222222222222-00",
+            "baggage": "stale=value",
+        }
+
+        class _RequestCaptured(Exception):
+            """Stop the SDK call once the send spy has recorded the prepared request."""
+
+        async def setup_botocore_client(*, use_async, both_enabled):
+            self.use_async = use_async
+            self.sqs = None
+            self.botocore_instrumentor = BotocoreInstrumentor() if not use_async or both_enabled else None
+            self.aiobotocore_instrumentor = AiobotocoreInstrumentor() if use_async or both_enabled else None
+            self.provider = TracerProvider(sampler=ALWAYS_ON)
+            self.exporter = InMemorySpanExporter()
+            self.provider.add_span_processor(SimpleSpanProcessor(self.exporter))
+            self.tracer = self.provider.get_tracer(__name__)
+            if self.botocore_instrumentor is not None:
+                propagator = CompositePropagator(
+                    [TraceContextTextMapPropagator(), AwsXRayPropagator(), W3CBaggagePropagator()]
+                )
+                self.botocore_instrumentor.instrument(tracer_provider=self.provider, propagator=propagator)
+            if self.aiobotocore_instrumentor is not None:
+                self.aiobotocore_instrumentor.instrument(tracer_provider=self.provider)
+
+            session = get_async_session() if use_async else get_session()
+            session.set_credentials("test-access-key", "test-secret-key")
+            self.send_spy = Mock(side_effect=_RequestCaptured)
+            self.request_headers = {}
+
+            def on_request_created(request, **kwargs):
+                self.raw_request = request
+                for name, value in self.request_headers.items():
+                    del request.headers[name]
+                    if value is not None:
+                        request.headers[name] = value
+
+            session.register("request-created.sqs.ListQueues", on_request_created)
+            session.register("before-send.sqs.ListQueues", self.send_spy)
+            client = session.create_client("sqs", region_name="us-east-1", endpoint_url="https://sqs.invalid")
+            if use_async:
+                self.async_client_context = client
+                self.sqs = await client.__aenter__()
+            else:
+                self.sqs = client
+
+        async def teardown_botocore_client(*, use_async):
+            try:
+                if self.sqs is not None:
+                    if use_async:
+                        await self.async_client_context.__aexit__(None, None, None)
+                    else:
+                        self.sqs.close()
+            finally:
+                if self.aiobotocore_instrumentor is not None:
+                    self.aiobotocore_instrumentor.uninstrument()
+                if self.botocore_instrumentor is not None:
+                    self.botocore_instrumentor.uninstrument()
+                self.provider.shutdown()
+
+        async def _capture_headers(request_headers=None, *, with_baggage=False):
+            self.request_headers = request_headers or {}
+            self.raw_request = None
+            self.send_spy.reset_mock()
+            token = context.attach(baggage.set_baggage("key", "value") if with_baggage else baggage.clear())
+            try:
+                with self.assertRaises(_RequestCaptured):
+                    if self.use_async:
+                        await self.sqs.list_queues()
+                    else:
+                        self.sqs.list_queues()
+            finally:
+                context.detach(token)
+
+            self.send_spy.assert_called_once()
+            prepared = self.send_spy.call_args.kwargs["request"].headers
+            headers = {}
+            for name in ("X-Amzn-Trace-Id", "traceparent", "baggage"):
+                if name in prepared:
+                    headers[name] = prepared[name].decode("ascii")
+                # Botocore appends a bytes copy of each text value before flattening duplicate headers.
+                values = [value for value in self.raw_request.headers.get_all(name, []) if isinstance(value, str)]
+                self.assertEqual(values, [headers[name]] if name in headers else [], name)
+            return headers
+
+        async def _assert_sdk_span_headers(
+            x_amzn_trace_id, *, request_headers=None, in_lambda=True, expected_source=None, with_baggage=False
+        ):
+            self.exporter.clear()
+            with patch.dict(os.environ, {"_X_AMZN_TRACE_ID": x_amzn_trace_id}):
+                if not in_lambda:
+                    del os.environ["AWS_LAMBDA_FUNCTION_NAME"]
+                with self.tracer.start_as_current_span("handler") as handler:
+                    headers = await _capture_headers(request_headers, with_baggage=with_baggage)
+
+            (sdk_span,) = (span for span in self.exporter.get_finished_spans() if span.kind == SpanKind.CLIENT)
+            self.assertEqual(sdk_span.parent, handler.get_span_context())
+            self.assertEqual(sdk_span.context.trace_id, handler.get_span_context().trace_id)
+            expected_trace_id = f"{handler.get_span_context().trace_id:032x}"
+            expected_span_id = f"{sdk_span.context.span_id:016x}"
+            expected_root = f"1-{expected_trace_id[:8]}-{expected_trace_id[8:]}"
+            fields = headers["X-Amzn-Trace-Id"].split(";")
+            self.assertEqual(fields[:3], [f"Root={expected_root}", f"Parent={expected_span_id}", "Sampled=1"])
+            source = x_amzn_trace_id if expected_source is None else expected_source
+            self.assertEqual(
+                fields[3:],
+                [
+                    field
+                    for field in source.split(";")
+                    if field and not field.startswith(("Root=", "Parent=", "Sampled="))
+                ],
+                (x_amzn_trace_id, request_headers),
+            )
+
+            if self.botocore_instrumentor is not None:
+                expected_traceparent = f"00-{expected_trace_id}-{expected_span_id}-{sdk_span.context.trace_flags:02x}"
+                self.assertEqual(headers["traceparent"], expected_traceparent)
+            else:
+                self.assertNotIn("traceparent", headers)
+            self.assertEqual(headers.get("baggage"), "key=value" if with_baggage else None)
+
+        try:
+            await setup_botocore_client(use_async=use_async, both_enabled=both_enabled)
+
+            if check_unpatched_upstream:
+                with self.subTest("should flag an upstream change to Lambda trace-header propagation", **sdk_config):
+                    os.environ["_X_AMZN_TRACE_ID"] = lambda_trace_id
+                    with self.tracer.start_as_current_span("handler") as handler:
+                        headers = await _capture_headers()
+                    (sdk_span,) = (span for span in self.exporter.get_finished_spans() if span.kind == SpanKind.CLIENT)
+                    self.assertEqual(sdk_span.parent, handler.get_span_context())
+                    self.assertEqual(
+                        headers["X-Amzn-Trace-Id"],
+                        lambda_trace_id,
+                        "Upstream no longer leaves the Lambda X-Ray header unchanged. "
+                        "Verify open-telemetry/opentelemetry-python-contrib#5554 and remove "
+                        "_apply_botocore_prepare_request_patch once both SDKs pass without it.",
+                    )
+                return
+
+            with self.subTest("should propagate the SDK span and preserve Lambda Lineage", **sdk_config):
+                await _assert_sdk_span_headers(lambda_trace_id)
+
+            with self.subTest("should propagate the SDK span without adding Lineage", **sdk_config):
+                await _assert_sdk_span_headers(trace_id_without_lineage)
+
+            with self.subTest("should preserve unknown fields and Lineage in their original order", **sdk_config):
+                await _assert_sdk_span_headers(trace_id_with_extra_field)
+
+            with self.subTest("should use _X_AMZN_TRACE_ID when the request header is missing in Lambda", **sdk_config):
+                await _assert_sdk_span_headers(lambda_trace_id, request_headers={"X-Amzn-Trace-Id": None})
+
+            with self.subTest("should prefer the request header when its Lineage differs from Lambda's", **sdk_config):
+                await _assert_sdk_span_headers(
+                    lambda_trace_id,
+                    request_headers={"X-Amzn-Trace-Id": request_trace_id},
+                    expected_source=request_trace_id,
+                )
+
+            with self.subTest("should ignore _X_AMZN_TRACE_ID outside Lambda", **sdk_config):
+                await _assert_sdk_span_headers(lambda_trace_id, in_lambda=False, expected_source="")
+
+            if self.botocore_instrumentor is not None:
+                with self.subTest("should replace stale traceparent and baggage values exactly once", **sdk_config):
+                    await _assert_sdk_span_headers(lambda_trace_id, request_headers=stale_headers, with_baggage=True)
+
+            if both_enabled:
+                with self.subTest("should inject each header once with both instrumentors enabled", **sdk_config):
+                    await _assert_sdk_span_headers(lambda_trace_id, with_baggage=True)
+
+            os.environ["_X_AMZN_TRACE_ID"] = lambda_trace_id
+            with self.subTest(
+                "should preserve the Lambda header without an active span", **sdk_config
+            ), suppress_instrumentation():
+                self.exporter.clear()
+                self.assertEqual(await _capture_headers(), {"X-Amzn-Trace-Id": lambda_trace_id})
+                self.assertEqual(self.exporter.get_finished_spans(), ())
+
+            if self.botocore_instrumentor is not None:
+                with self.subTest(
+                    "should propagate baggage without an active span", **sdk_config
+                ), suppress_instrumentation():
+                    self.assertEqual(
+                        await _capture_headers(with_baggage=True),
+                        {"X-Amzn-Trace-Id": lambda_trace_id, "baggage": "key=value"},
+                    )
+            else:
+                with self.subTest(
+                    "should omit baggage when only X-Ray is enabled", **sdk_config
+                ), suppress_instrumentation():
+                    self.assertEqual(await _capture_headers(with_baggage=True), {"X-Amzn-Trace-Id": lambda_trace_id})
+        finally:
+            await teardown_botocore_client(use_async=use_async)
 
     # TODO: Remove this temporary Bedrock disable test once upstream PR #5266 is merged
     # and we've consumed the upstream change: https://github.com/open-telemetry/opentelemetry-python-contrib/pull/5266
@@ -926,6 +1154,11 @@ class TestInstrumentationPatch(TestCase):
         self.assertIsNotNone(test_instrumentor.propagator)
         # The default propagator should not be the global propagator initially
         # This test ensures upstream hasn't changed their default behavior
+        # Upstream botocore and aiobotocore instrumentors have their own trace header injection
+        self.assertIsNot(
+            BotocoreInstrumentor._patched_endpoint_prepare_request,
+            AiobotocoreInstrumentor._patched_endpoint_prepare_request,
+        )
 
     def _test_patched_botocore_propagator(self):
         """Test that BotocoreInstrumentor uses global propagator after patching."""
@@ -933,6 +1166,11 @@ class TestInstrumentationPatch(TestCase):
         test_instrumentor = BotocoreInstrumentor()
         # After patching, the propagator should be the global one
         self.assertEqual(test_instrumentor.propagator, get_global_textmap())
+        # After patching, botocore and aiobotocore instrumentors share the merging trace header injection
+        self.assertIs(
+            BotocoreInstrumentor._patched_endpoint_prepare_request,
+            AiobotocoreInstrumentor._patched_endpoint_prepare_request,
+        )
 
     def _test_unpatched_starlette_instrumentation(self):
         """Test unpatched starlette instrumentation dependencies."""

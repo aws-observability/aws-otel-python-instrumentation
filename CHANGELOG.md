@@ -11,6 +11,10 @@ For any change that affects end users of this package, please add an entry under
 If your change does not need a CHANGELOG entry, add the "skip changelog" label to your PR.
 
 ## Unreleased
+- fix(botocore): AWS SDK calls now propagate the active span in the `X-Amzn-Trace-Id` header when the request
+  already has one, such as the trace header botocore adds in AWS Lambda. Root, Parent and Sampled come from the
+  active span; all other fields, including `Lineage`, are kept unchanged.
+  ([#1016](https://github.com/aws-observability/aws-otel-python-instrumentation/pull/1016))
 - feat: the operator auto-instrumentation image's opt-in crash-loop guard
   (`OTEL_AWS_INSTRUMENTATION_GUARD_ENABLED=true`): in a Kubernetes container whose last two runs ended within 100
   seconds of the SDK starting, the SDK is skipped for the rest of the pod's life, and given back if the application
